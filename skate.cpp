@@ -3762,10 +3762,10 @@ static V3 ikJoint(V3 a, V3 target, float l1, float l2, V3 hint, V3& end) {
 // Near-camera character uses indexed elliptical cross sections. The shared pose and
 // IK still drive it; distant pedestrians retain their original inexpensive silhouette.
 struct GarmentRing { float y, w, d, z; };
-static void garment(MeshBuilder& mb, const M4& xf, std::initializer_list<GarmentRing> rings, Col c, uint8_t mat) {
-    constexpr int sides=8;
-    static const float X[sides]={0,.7071f,1,.7071f,0,-.7071f,-1,-.7071f};
-    static const float Z[sides]={1,.7071f,0,-.7071f,-1,-.7071f,0,.7071f};
+static void garment(MeshBuilder& mb, const M4& xf, std::initializer_list<GarmentRing> rings, Col c, uint8_t mat, bool drape=false, bool face=false) {
+    constexpr int sides=12;
+    static const float X[sides]={0,.5f,.866f,1,.866f,.5f,0,-.5f,-.866f,-1,-.866f,-.5f};
+    static const float Z[sides]={1,.866f,.5f,0,-.5f,-.866f,-1,-.866f,-.5f,0,.5f,.866f};
     uint32_t first=(uint32_t)mb.v.size();
     int row=0;
     for (const auto& k : rings) {
@@ -3775,9 +3775,23 @@ static void garment(MeshBuilder& mb, const M4& xf, std::initializer_list<Garment
             V3 pos(X[j]*k.w,k.y,k.z+Z[j]*k.d);
             // The profile tangent supplies the missing vertical normal of a
             // tapered sleeve, cheek or shoe; fabric folds follow the skeleton.
+            float light=1.f;
+            if(face){
+                float cheek=std::max(0.f,Z[j]);
+                light=.86f+.12f*cheek+(k.y<-.06f?-.08f:0.f);
+            }
+            if(drape){
+                // Off-axis tension creases are attached to the torso. Each
+                // row offsets the lower hem a little differently left/right.
+                float hem=clampf((.11f-k.y)*3.1f,0.f,1.f);
+                float ridge=std::sin(15.f*k.y+X[j]*2.8f)*std::cos(j*1.6f+k.y*3.f);
+                pos.y+=hem*(.018f*X[j]+.010f*Z[j]);
+                pos.z+=hem*.014f*ridge*Z[j];pos.x+=hem*.010f*ridge*X[j];
+                light=.98f+hem*.12f*ridge;
+            }
             V3 along(X[j]*(hi.w-lo.w),hi.y-lo.y,hi.z-lo.z+Z[j]*(hi.d-lo.d));
             V3 around(Z[j]*k.w,0,-X[j]*k.d);
-            mb.vert(xPoint(xf,pos),norm(xDir(xf,cross(around,along))),c,mat);
+            mb.vert(xPoint(xf,pos),norm(xDir(xf,cross(around,along))),(drape||face)?shade(c,light):c,mat);
             if(row){ uint32_t a=first+(row-1)*sides+j,b=first+(row-1)*sides+(j+1)%sides;
                 mb.idx.insert(mb.idx.end(),{a,b,b+sides,a,b+sides,a+sides}); }
         }
@@ -3847,7 +3861,9 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     M4 shirt=mBasis(WD(tLeft),WD(tUp),WD(tFwd),W(pel+tUp*(.3f*s)));
     if(close){
         garment(mb,hips*mScale(V3(s,s,s)),{{-.103f,.162f,.121f,-.005f},{.025f,.185f,.13f,0},{.10f,.151f,.112f,0}},o.pants,MAT_CLOTH);
-        garment(mb,shirt*mScale(V3(s,s,s)),{{-.275f,.184f,.138f,0},{-.251f,.187f,.14f,-.004f},{-.225f,.173f,.128f,-.011f},{-.173f,.181f,.138f,-.013f},{-.112f,.168f,.124f,0},{.057f,.190f,.145f,.014f},{.181f,.207f,.134f,.006f},{.245f,.082f,.078f,0}},o.shirt,MAT_CLOTH);
+        M4 S=shirt*mScale(V3(s,s,s));
+        garment(mb,S,{{-.294f,.201f,.159f,0},{-.276f,.203f,.157f,-.003f},{-.240f,.193f,.148f,-.009f},{-.177f,.181f,.139f,-.012f},{-.114f,.172f,.126f,0},{-.060f,.180f,.132f,.005f},{.06f,.191f,.145f,.014f},{.17f,.207f,.136f,.006f},{.202f,.183f,.123f,.003f},{.244f,.079f,.071f,0}},o.shirt,MAT_CLOTH,true);
+        garment(mb,S,{{.229f,.091f,.081f,0},{.245f,.080f,.074f,0},{.249f,.073f,.067f,0}},shade(o.shirt,.70f),MAT_CLOTH);
     }else{
         mb.box(hips,V3(.19f*s,.1f*s,.13f*s),o.pants,MAT_CLOTH);
         mb.box(shirt,V3(.2f*s,.26f*s,.125f*s),o.shirt,MAT_CLOTH);
@@ -3861,14 +3877,27 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     M4 HB = mBasis(WD(hLeft), WD(hUp), WD(hFwd), W(headC));
     if(close){
         M4 H=HB*mScale(V3(s,s,s));
-        garment(mb,H,{{-.122f,.053f,.070f,.012f},{-.073f,.079f,.092f,.011f},{.027f,.096f,.104f,0},{.098f,.086f,.093f,-.005f}},o.skin,MAT_SKIN);
+        garment(mb,H,{{-.122f,.053f,.070f,.012f},{-.073f,.079f,.092f,.011f},{.027f,.096f,.104f,0},{.098f,.086f,.093f,-.005f}},o.skin,MAT_SKIN,false,true);
         mb.sphere(H*mTranslate(V3(0,.002f,.104f)),V3(.018f,.024f,.018f),6,4,o.skin,MAT_SKIN);
         // Hair below the cap at the nape, but leave the face and ears exposed.
         mb.sphere(H*mTranslate(V3(0,.034f,-.055f)),V3(.092f,.086f,.061f),8,5,o.hair,MAT_CLOTH);
+        // Features follow the curved face instead of a pair of floating black cubes.
+        auto feature=[&](V3 p,V3 r,Col c){mb.sphere(H*mTranslate(p),r,8,4,c,MAT_SKIN);};
+        for(int k:{-1,1}){
+            float q=(float)k;
+            feature(V3(.037f*q,.023f,.089f),V3(.018f,.006f,.009f),hexc(0xc9afa1));
+            feature(V3(.036f*q,.023f,.097f),V3(.006f,.0055f,.003f),hexc(0x413730));
+            feature(V3(.037f*q,.039f,.089f),V3(.023f,.005f,.006f),shade(o.hair,1.30f));
+            feature(V3(.029f*q,-.041f,.097f),V3(.012f,.022f,.005f),shade(o.skin,.94f));
+        }
+        feature(V3(0,-.047f,.104f),V3(.029f,.0047f,.006f),shade(o.skin,.62f));
+        feature(V3(0,-.054f,.104f),V3(.021f,.005f,.006f),shade(o.skin,.90f));
         for(int side:{-1,1})mb.sphere(H*mTranslate(V3(.093f*side,.010f,-.009f)),V3(.016f,.026f,.017f),6,4,o.skin,MAT_SKIN);
     } else mb.box(HB, V3(0.1f * s, 0.12f * s, 0.11f * s), o.skin, MAT_SKIN);
+    if(!close) {
     mb.box(HB * mTranslate(V3(0.035f * s, 0.025f * s, 0.112f * s)), V3(0.018f * s, 0.012f * s, 0.004f * s), hexc(0x151515), MAT_PLAIN);
     mb.box(HB * mTranslate(V3(-0.035f * s, 0.025f * s, 0.112f * s)), V3(0.018f * s, 0.012f * s, 0.004f * s), hexc(0x151515), MAT_PLAIN);
+    }
     if(close && (o.hat_==1||o.hat_==2)){
         M4 H=HB*mScale(V3(s,s,s)); float dir=o.hat_==1?1.f:-1.f;
         garment(mb,H,{{.065f,.101f,.116f,0},{.101f,.104f,.115f,0},{.145f,.079f,.081f,-.005f},{.153f,.031f,.033f,-.008f}},o.hat,MAT_CLOTH);
@@ -3885,15 +3914,26 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     // arms
     for (int k = 0; k < 2; k++) {
         float sg = k == 0 ? 1.f : -1.f;
-        V3 sh = neck - tUp * (0.06f * s) + tLeft * (0.22f * sg * s);
+        V3 sh = neck - tUp * ((close?.094f:.06f) * s) + tLeft * ((close?.184f:.22f) * sg * s);
         V3 hand = (k == 0 ? p.handL : p.handR) * s;
         V3 hint = k == 0 ? p.elbowHintL : p.elbowHintR;
         V3 end;
         V3 elbow = ikJoint(sh, hand, 0.29f * s, 0.27f * s, hint, end);
-        segment(W(sh),W(elbow),.12f*s,.12f*s,WD(tFwd),o.shirt,MAT_CLOTH,1.26f,1.21f,1.05f);
+        if(close){
+            // A rounded sleeve cap bridges the shoulder and the upper arm.
+            V3 dir=norm(W(elbow)-W(sh)),right=norm(WD(tFwd)-dir*dot(WD(tFwd),dir));
+            float l=len(elbow-sh); M4 A=mBasis(right,dir,cross(right,dir),W(sh));
+            garment(mb,A,{{-.054f*s,.041f*s,.046f*s,0},{-.023f*s,.071f*s,.072f*s,0},{.027f*s,.082f*s,.085f*s,0},{l*.62f,.074f*s,.077f*s,0},{l*.84f,.064f*s,.071f*s,0},{l*.88f,.066f*s,.071f*s,0}},o.shirt,MAT_CLOTH);
+            segment(W(sh+(elbow-sh)*.81f),W(elbow),.085f*s,.085f*s,WD(tFwd),o.longSleeves?o.shirt:o.skin,o.longSleeves?MAT_CLOTH:MAT_SKIN,.98f,1.f,1.f);
+        }else segment(W(sh),W(elbow),.12f*s,.12f*s,WD(tFwd),o.shirt,MAT_CLOTH,1.26f,1.21f,1.05f);
         segment(W(elbow),W(end),.085f*s,.085f*s,WD(tFwd),o.longSleeves?o.shirt:o.skin,o.longSleeves?MAT_CLOTH:MAT_SKIN,1.02f,1.06f,.72f);
         V3 hd = norm(end - elbow);
-        segment(W(end),W(end+hd*(.09f*s)),.08f*s,.05f*s,WD(tFwd),o.skin,MAT_SKIN,.77f,1.02f,.64f);
+        if(close){
+            V3 palm=end+hd*(.051f*s), sideways=tFwd-hd*dot(tFwd,hd);
+            if(len(sideways)>.0001f) sideways=norm(sideways);
+            segment(W(end-hd*(.008f*s)),W(palm+hd*(.060f*s)),.066f*s,.047f*s,WD(tFwd),o.skin,MAT_SKIN,.71f,1.10f,.53f);
+            segment(W(palm+sideways*(.021f*s)),W(palm+sideways*(.036f*s)+hd*(.034f*s)),.026f*s,.029f*s,WD(tLeft),shade(o.skin,.94f),MAT_SKIN,1.f,.92f,.61f);
+        }else segment(W(end),W(end+hd*(.09f*s)),.08f*s,.05f*s,WD(tFwd),o.skin,MAT_SKIN,.77f,1.02f,.64f);
     }
     if (o.bag) {
         V3 bc = pel + left * (-0.26f * s) + V3(0, -0.1f * s, 0);
