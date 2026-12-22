@@ -331,7 +331,7 @@ static inline bool glyphPixel(int ch, int x, int y) {
 enum Mat : uint8_t {
     MAT_PLAIN = 0, MAT_BRICK, MAT_WINDOWS, MAT_STONEWIN, MAT_GLASSWALL, MAT_ASPHALT, MAT_SIDEWALK,
     MAT_EMISSIVE, MAT_WOOD, MAT_METAL, MAT_FOLIAGE, MAT_FENCE, MAT_SHOPGLASS, MAT_PAVERS, MAT_AWNING,
-    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD
+    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT
 };
 
 struct Vtx {
@@ -700,16 +700,29 @@ void main(){
     spec=mix(0.95,0.20,bars); shin=125.0; emit=(1.0-bars)*0.72;
   } else if(m == 5){                                        // asphalt
     vec2 p = vPos.xz;
-    float coarse = vnoise(p * 0.58);
-    float grain = vnoise(p * 27.0);
-    float nearDetail = 1.0 - smoothstep(0.25, 1.1, max(fwidth(p.x), fwidth(p.y))*27.0);
-    float repave = smoothstep(0.55, 0.62, vnoise(p*0.16 + 4.0));
-    // Fresh bitumen is darker; aggregate and fine tar seams fade into its average at range.
-    float seam = abs(vnoise(p*0.38 + coarse*0.33) - 0.51);
-    float tar = (1.0 - smoothstep(0.005, 0.018 + fwidth(seam), seam)) * smoothstep(0.40, 0.65, coarse);
-    base *= (1.11 + 0.28*(coarse-0.5) - 0.16*repave - 0.35*tar);
-    base += vec3(0.11,0.10,0.09) * (grain-0.42) * nearDetail;
-    spec = 0.06 + tar*0.15; shin = 18.0;
+    // Ageing binder, oxidised shoulders, compacted wheel paths, and tar-filled cracks.
+    // These are world-space fields, so the road does not swim when the skater moves.
+    float slab = vnoise(p*.23), stone = vnoise(p*6.6);
+    float fine = 1.0-smoothstep(.22,1.15,max(fwidth(p.x),fwidth(p.y))*29.0);
+    float grit = (vnoise(p*29.0)-.5)*fine;
+    float trafficAxis = (abs(p.x)<9.0 && abs(p.y)>7.0) ? p.x : p.y;
+    float lane = abs(fract(trafficAxis/4.5+.5)-.5)*4.5;
+    float track = 1.0-smoothstep(.32,.89,abs(lane-.81));
+    float crackField = vnoise(p*.44) + .13*vnoise(p*2.9);
+    float crackDist = abs(crackField-.53);
+    float tar = (1.0-smoothstep(.004,.012+fwidth(crackField)*.65,crackDist)) *
+                smoothstep(.34,.66,slab);
+    base = mix(vec3(.33,.31,.29),vec3(.48,.46,.43),slab) +
+           vec3((stone-.5)*.084 + grit*.12);
+    base *= (1.0-.12*track)*(1.0-.28*tar);
+    spec = .045+.06*track+.08*tar; shin=22.0;
+  } else if(m == 25){                                      // worn road marking
+    float age=vnoise(vPos.xz*1.17);
+    float chips=vnoise(vPos.xz*34.0);
+    float fine=1.0-smoothstep(.25,1.0,max(fwidth(vPos.x),fwidth(vPos.z))*34.0);
+    float missing=smoothstep(.45,.73,chips)*fine*smoothstep(.32,.70,age);
+    base=mix(base*vec3(.91,.90,.86),vec3(.38,.37,.35),.10+missing*.69);
+    spec=.035; shin=18.0;
   } else if(m == 6){                                        // sidewalk slabs
     vec2 g = vPos.xz / 1.52;
     vec2 gi = floor(g), gf = fract(g);
@@ -1759,7 +1772,7 @@ static void facadeRow(V3 left, V3 out, float length, float depth, uint32_t seed,
 
 static void stripeQuad(V3 a, V3 dirLong, V3 dirWide, float L, float W, Col c) {
     V3 p0 = a, p1 = a + dirWide * W, p2 = p1 + dirLong * L, p3 = a + dirLong * L;
-    SM.quadOut(p0, p1, p2, p3, V3(0, 1, 0), c, MAT_PLAIN);
+    SM.quadOut(p0, p1, p2, p3, V3(0, 1, 0), c, MAT_ROADPAINT);
 }
 
 static void buildStreets() {
