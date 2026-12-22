@@ -1046,7 +1046,11 @@ void main(){
   if(vKind == 0) g = waveGrad(vPos.xz, t, 0.9);
   else if(vKind == 1){
     vec2 d = vPos.xz - uPoolCenter; float r = length(d);
-    g = normalize(d + 1e-4) * cos(r*9.0 - t*6.0) * 0.18 + waveGrad(vPos.xz, t, 3.0)*0.25;
+    // Intersect the central wave train with the return from the rim.
+    vec2 radial=d/max(.01,r);
+    float decay=1./(1.+r*.85);
+    g=radial*(cos(r*12.-t*6.2)*.17*decay+cos((4.5-r)*8.-t*5.)*.044)
+      +vec2(sin(d.y*11.+d.x*3.+t*1.7),sin(d.x*9.-t*1.15))*.031;
   } else {
     g = waveGrad(vPos.xz*2.0, t*0.3, 2.0) * 0.12;
     alpha = vCol.b;                                    // puddle edge fade
@@ -1065,8 +1069,15 @@ void main(){
   vec3 deep = vKind == 0 ? vec3(0.05,0.12,0.13) : (vKind == 1 ? vec3(0.08,0.24,0.28) : vec3(0.08,0.08,0.08));
   vec3 lsh = vLight.xyz / vLight.w * 0.5 + 0.5;
   vec3 col = mix(deep * (0.5 + 0.5*max(uSunDir.y,0.0)), refl, clamp(fr + (vKind==2?0.35:0.1), 0.0, 1.0));
+  if(vKind==1){
+    float radius=length(vPos.xz-uPoolCenter);
+    float rimShade=smoothstep(.03,.46,4.5-radius);
+    vec3 floorStone=vec3(.29,.335,.30)*(.85+.16*vnoise(vPos.xz*1.9));
+    vec3 submerged=mix(floorStone,vec3(.13,.25,.24),.46)*(.64+.36*rimShade);
+    col=mix(submerged,refl,fr*.84);
+  }
   vec3 H = normalize(uSunDir + V);
-  col += uSunCol * pow(max(dot(n, H), 0.0), 220.0) * 3.0;
+  col += uSunCol * pow(max(dot(n, H), 0.0), 220.0) * (vKind==1?.69:3.0);
   if(vKind == 0){ float foam = smoothstep(0.72, 0.9, fbm(vPos.xz*0.6 + vec2(t*0.2, 0.0))); col += vec3(0.5)*foam*0.25; }
   col = applyFog(col, vPos);
   fragColor = vec4(grade(col), vKind == 0 ? 1.0 : (vKind == 1 ? 0.88 : alpha * (0.35 + 0.6*fr)));
@@ -2001,14 +2012,29 @@ static void buildNW() {
 static void buildFountain(float cx, float cz) {
     const int N = 24;
     float rOut = 5.0f, rIn = 4.5f, top = SH + 0.5f;
-    Col rim = hexc(0xb9b2a4);
+    Col rim = hexc(0xa6a090);
     for (int i = 0; i < N; i++) {
         float a0 = TAU * i / N, a1 = TAU * (i + 1) / N, am = (a0 + a1) * 0.5f;
         float rm = (rOut + rIn) * 0.5f;
         float segL = 2 * rm * std::sin(PI / N) + 0.06f;
         V3 c = V3(cx, 0, cz) + V3(std::sin(am), 0, std::cos(am)) * rm;
-        Col t = shade(rim, 1.1f);
-        solidBox(c.x, c.z, am, segL * 0.5f, (rOut - rIn) * 0.5f, SH, top, rim, MAT_GRANITE, SURF_CONCRETE, false, &t);
+        // Retain original collision/rail geometry. Build wedge-shaped coping
+        // instead of intersecting rectangular blocks with overlapping flat tops.
+        world.addBox(c.x,c.z,am,segL*.5f,(rOut-rIn)*.5f,SH,top,SURF_CONCRETE,false);
+        const float rs[]={rOut-.045f,rOut-.045f,rOut,rOut,rOut-.028f,rIn+.025f,rIn,rIn};
+        const float ys[]={SH,top-.12f,top-.10f,top-.035f,top,top,top-.025f,SH};
+        const float tone[]={.77f,.68f,.89f,1.08f,1.02f,.86f,.69f};
+        auto stoneAt=[&](float a,int j){return V3(cx+std::sin(a)*rs[j],ys[j],cz+std::cos(a)*rs[j]);};
+        float piece=.91f+.10f*hashf(i,21,6);
+        for(int j=0;j<7;j++){
+            float s0=a0+.0014f,s1=a1-.0014f;
+            V3 outward(std::sin(am)*(ys[j+1]-ys[j]),rs[j]-rs[j+1],std::cos(am)*(ys[j+1]-ys[j]));
+            SM.quadOut(stoneAt(s0,j),stoneAt(s1,j),stoneAt(s1,j+1),stoneAt(s0,j+1),
+                outward,shade(rim,piece*tone[j]),MAT_GRANITE);
+            // Mortar fills rather than leaves a light leak between stones.
+            SM.quadOut(stoneAt(s1,j),stoneAt(a1+.0014f,j),stoneAt(a1+.0014f,j+1),stoneAt(s1,j+1),
+                outward,shade(rim,.63f*tone[j]),MAT_GRANITE);
+        }
         V3 p0 = V3(cx + std::sin(a0) * rm, top, cz + std::cos(a0) * rm), p1 = V3(cx + std::sin(a1) * rm, top, cz + std::cos(a1) * rm);
         addRailW(p0, p1, RK_LEDGE);
     }
@@ -2024,10 +2050,11 @@ static void buildFountain(float cx, float cz) {
     for (int i = 0; i < N; i++) WM.idx.insert(WM.idx.end(), {c0, c0 + 1 + (uint32_t)i, c0 + 1 + (uint32_t)((i + 1) % N)});
     world.pools.push_back({cx, cz, rIn, SH + 0.05f});
     // centre sculpture: pedestal, bowl, spout
-    Col stone = hexc(0xc9c1b0);
+    Col stone = hexc(0xb5ab96);
     SM.cylinder(frame(cx, SH, cz, 0), 0.8f, 1.1f, 12, stone, MAT_GRANITE);
-    SM.cylinder(frame(cx, SH + 1.1f, cz, 0), 0.6f, 0.25f, 12, stone, MAT_GRANITE, true, 1.9f);
-    SM.cylinder(frame(cx, SH + 1.35f, cz, 0), 1.9f, 0.12f, 12, stone, MAT_GRANITE);
+    SM.cylinder(frame(cx, SH + 1.1f, cz, 0), 0.6f, 0.25f, 32, stone, MAT_GRANITE, true, 1.9f);
+    SM.cylinder(frame(cx, SH+1.35f, cz, 0),1.9f,.082f,32,shade(stone,.84f),MAT_GRANITE,false);
+    SM.cylinder(frame(cx, SH+1.432f, cz, 0),1.9f,.038f,32,stone,MAT_GRANITE,true,1.866f);
     SM.cylinder(frame(cx, SH + 1.47f, cz, 0), 0.25f, 0.9f, 8, stone, MAT_GRANITE, true, 0.12f);
     world.addBox(cx, cz, 0, 0.8f, 0.8f, SH, SH + 1.1f, SURF_CONCRETE);
     world.addBox(cx, cz, 0, 1.3f, 1.3f, SH + 1.1f, SH + 1.47f, SURF_CONCRETE);
