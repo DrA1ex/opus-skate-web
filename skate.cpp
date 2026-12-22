@@ -331,7 +331,7 @@ static inline bool glyphPixel(int ch, int x, int y) {
 enum Mat : uint8_t {
     MAT_PLAIN = 0, MAT_BRICK, MAT_WINDOWS, MAT_STONEWIN, MAT_GLASSWALL, MAT_ASPHALT, MAT_SIDEWALK,
     MAT_EMISSIVE, MAT_WOOD, MAT_METAL, MAT_FOLIAGE, MAT_FENCE, MAT_SHOPGLASS, MAT_PAVERS, MAT_AWNING,
-    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT, MAT_COURTLINE, MAT_GRIP
+    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT, MAT_COURTLINE, MAT_GRIP, MAT_BASINSTONE
 };
 
 struct Vtx {
@@ -409,34 +409,36 @@ struct MeshBuilder {
     // Cylinder along local Y from 0..h
     void cylinder(const M4& xf, float r, float h, int seg, Col col, uint8_t mat, bool caps = true, float rTop = -1) {
         if (rTop < 0) rTop = r;
-        for (int i = 0; i < seg; i++) {
-            float a0 = TAU * i / seg, a1 = TAU * (i + 1) / seg;
-            V3 d0(std::sin(a0), 0, std::cos(a0)), d1(std::sin(a1), 0, std::cos(a1));
-            V3 p[4] = {xPoint(xf, d0 * r), xPoint(xf, d1 * r), xPoint(xf, d1 * rTop + V3(0, h, 0)), xPoint(xf, d0 * rTop + V3(0, h, 0))};
-            V3 n[4] = {norm(xDir(xf, d0)), norm(xDir(xf, d1)), norm(xDir(xf, d1)), norm(xDir(xf, d0))};
-            quadSmooth(p, n, col, mat);
-            if (caps) {
-                tri(xPoint(xf, V3(0, h, 0)), xPoint(xf, d0 * rTop + V3(0, h, 0)), xPoint(xf, d1 * rTop + V3(0, h, 0)), col, mat);
-                tri(xPoint(xf, V3(0, 0, 0)), xPoint(xf, d1 * r), xPoint(xf, d0 * r), col, mat);
-            }
+        // A wheel may have several coaxial rings. Share their rim vertices,
+        // keeping separate hard cap normals without ten vertices per segment.
+        uint32_t first=(uint32_t)v.size(), stride=caps?4u:2u;
+        uint32_t top=0,bottom=0;
+        if(caps){top=vert(xPoint(xf,V3(0,h,0)),norm(xDir(xf,V3(0,1,0))),col,mat);
+            bottom=vert(xPoint(xf,V3()),norm(xDir(xf,V3(0,-1,0))),col,mat);first+=2;}
+        for(int i=0;i<seg;i++){
+            float a=TAU*i/seg;V3 d(std::sin(a),0,std::cos(a)),n=norm(xDir(xf,d));
+            V3 lo=xPoint(xf,d*r), hi=xPoint(xf,d*rTop+V3(0,h,0));
+            vert(lo,n,col,mat);vert(hi,n,col,mat);
+            if(caps){vert(lo,norm(xDir(xf,V3(0,-1,0))),col,mat);vert(hi,norm(xDir(xf,V3(0,1,0))),col,mat);}
+        }
+        for(int i=0;i<seg;i++){
+            uint32_t p=first+stride*i,q=first+stride*((i+1)%seg);
+            idx.insert(idx.end(),{p,q,q+1,p,q+1,p+1});
+            if(caps)idx.insert(idx.end(),{top,p+3,q+3,bottom,q+2,p+2});
         }
     }
-    // Low-poly ellipsoid
-    void sphere(const M4& xf, V3 rad, int seg, int rings, Col col, uint8_t mat) {
-        auto P = [&](int i, int j) {
-            float th = PI * i / rings, ph = TAU * j / seg;
-            return V3(std::sin(th) * std::sin(ph), std::cos(th), std::sin(th) * std::cos(ph));
-        };
-        for (int i = 0; i < rings; i++)
-            for (int j = 0; j < seg; j++) {
-                V3 u[4] = {P(i, j), P(i + 1, j), P(i + 1, j + 1), P(i, j + 1)};
-                V3 p[4], n[4];
-                for (int k = 0; k < 4; k++) {
-                    p[k] = xPoint(xf, mulv(u[k], rad));
-                    n[k] = norm(xDir(xf, V3(u[k].x / rad.x, u[k].y / rad.y, u[k].z / rad.z)));
-                }
-                quadSmooth(p, n, col, mat);
-            }
+    // Indexed latitude rings keep curved facial details inside the existing
+    // per-skater vertex budget. Cap poles have one vertex, not coincident quads.
+    void sphere(const M4& xf,V3 rad,int seg,int rings,Col col,uint8_t mat) {
+        auto emit=[&](V3 p){return vert(xPoint(xf,mulv(p,rad)),norm(xDir(xf,V3(p.x/rad.x,p.y/rad.y,p.z/rad.z))),col,mat);};
+        uint32_t north=emit(V3(0,1,0)), south=emit(V3(0,-1,0)),first=(uint32_t)v.size();
+        for(int i=1;i<rings;i++){float th=PI*i/rings,st=std::sin(th),ct=std::cos(th);
+            for(int j=0;j<seg;j++){float ph=TAU*j/seg;emit(V3(st*std::sin(ph),ct,st*std::cos(ph)));}}
+        for(int j=0;j<seg;j++){uint32_t p=first+j,q=first+(j+1)%seg;
+            idx.insert(idx.end(),{north,p,q});
+            for(int i=1;i<rings-1;i++){idx.insert(idx.end(),{p,p+(uint32_t)seg,q+(uint32_t)seg,p,q+(uint32_t)seg,q});p+=seg;q+=seg;}
+            idx.insert(idx.end(),{p,south,q});
+        }
     }
     // Pixel text on a plane: 'right' and 'up' are unit vectors, 'px' pixel size. Returns width.
     float text3D(const std::string& s, V3 origin, V3 right, V3 up, float px, Col col, uint8_t mat, float depth = 0) {
@@ -947,6 +949,16 @@ void main(){
   else if(m == 18){ float gn = vnoise(fuv*14.0 + vPos.y*9.0); base *= 0.9 + 0.14*mix(gn, 0.5, smoothstep(0.1, 0.4, fwidth(fuv.x*14.0))); spec = 0.25; shin = 50.0; }
   else if(m == 19){ base *= 0.9 + 0.12*vnoise(fuv*25.0); wrap = 0.25; }
   else if(m == 20){ spec = 0.7; shin = 80.0; refl = 0.25; }
+  else if(m == 28){
+    // Weathered limestone: the wet lower band belongs to the stone, not to
+    // a decal floating over the pool. Fade its tiny pores with distance.
+    vec2 p=fuv; float footprint=max(fwidth(p.x),fwidth(p.y));
+    float bed=vnoise(vec2((p.x+p.y*.23)*1.7,vPos.y*12.));
+    float pores=(vnoise(p*44.)-.5)*(1.-smoothstep(.007,.03,footprint));
+    float wet=1.-smoothstep(.30,.81,vPos.y+.045*bed);
+    base=mix(base,base*vec3(.69,.73,.71),wet)*(.88+.16*bed+.10*pores);
+    spec=.08+.27*wet;shin=35.+40.*wet;
+  }
   else if(m == 27){
     // Board-space UV in the color bytes keeps grip grain attached in flips.
     vec2 p=vCol.rg*vec2(.21,.90);
@@ -1074,7 +1086,7 @@ void main(){
     p.y += 0.12*sin(p.x*0.35 + uTime*1.3) + 0.08*sin(p.z*0.5 - uTime*1.7 + p.x*0.2);
   }
   vFlowN = aNrm;
-  if(vKind>=3){
+  if(vKind==3 || vKind==4){
     float amp=aCol.r*.021;
     p.xz+=amp*vec2(sin(p.y*8.-uTime*7.+aCol.g*3.),cos(p.y*11.-uTime*9.));
   }
@@ -1101,26 +1113,39 @@ void main(){
   float t = uTime;
   vec2 g;
   float alpha = 1.0;
-  if(vKind>=3){
+  if(vKind==3 || vKind==4){
     // A coherent stream is visible even on the first frame; the existing
     // particle emitter adds the droplets and spray breaking away from it.
     vec3 n=normalize(vFlowN);
     float bands=.5+.5*sin(vPos.y*21.+(vKind==3?-8.:11.)*t+vCol.g*6.);
+    float bead=vnoise(vec2(vCol.g*89.,vPos.y*21.+t*(vKind==3?-9.:8.)));
     n=normalize(n+vec3(.11*bands,.13*bands,.06));
     vec3 V=normalize(uCamPos-vPos), R=reflect(-V,n);
     float edge=pow(1.-abs(dot(V,n)),2.);
-    vec3 tint=mix(skyColor(R),vec3(.84,.88,.89),.30+.24*bands);
-    fragColor=vec4(grade(applyFog(tint,vPos)),.48+.38*edge+.08*bands);
+    vec3 tint=mix(vec3(.33,.42,.45),skyColor(R),.42+.49*edge);
+    float glint=pow(max(0.,dot(n,normalize(V+uSunDir))),29.);
+    tint+=vec3(.94,.94,.87)*(glint+.29*smoothstep(.57,.84,bead));
+    float opacity=vKind==3?.54+.33*bead:.08+.37*edge+.28*bead;
+    fragColor=vec4(grade(applyFog(tint,vPos)),opacity);
     return;
   }
   if(vKind == 0) g = waveGrad(vPos.xz, t, 0.9);
-  else if(vKind == 1){
+  else if(vKind == 1 || vKind == 5){
     vec2 d = vPos.xz - uPoolCenter; float r = length(d);
     // Intersect the central wave train with the return from the rim.
     vec2 radial=d/max(.01,r);
     float decay=1./(1.+r*.85);
-    g=radial*(cos(r*12.-t*6.2)*.17*decay+cos((4.5-r)*8.-t*5.)*.044)
-      +vec2(sin(d.y*11.+d.x*3.+t*1.7),sin(d.x*9.-t*1.15))*.031;
+    g=radial*(cos(r*12.-t*6.2)*.12*decay+cos((4.5-r)*8.-t*5.)*.025);
+    // Ripple origins coincide with the overflow apron rather than a single
+    // perfectly concentric bullseye. Short waves vanish past their pixel size.
+    float angle=atan(d.x,d.y),cell=floor(angle/.369599+.5);
+    float da=angle-cell*.369599; vec2 q=vec2(da*2.12,r-2.12);
+    float impact=length(q);vec2 tang=vec2(radial.y,-radial.x);
+    vec2 localN=(tang*q.x+radial*q.y)/max(.025,impact);
+    float resolved=1.-smoothstep(.009,.058,max(fwidth(d.x),fwidth(d.y)));
+    g+=localN*cos(impact*27.-t*6.)*.115/(1.+impact*4.5)*resolved;
+    g+=vec2(sin(d.y*13.+d.x*4.+t*1.7),sin(d.x*12.-d.y*3.-t*1.15))*.037*resolved;
+    if(vKind==5)g+=.10*radial*cos(r*24.-t*5.);
   } else {
     g = waveGrad(vPos.xz*2.0, t*0.3, 2.0) * 0.12;
     alpha = vCol.b;                                    // puddle edge fade
@@ -1139,18 +1164,40 @@ void main(){
   vec3 deep = vKind == 0 ? vec3(0.05,0.12,0.13) : (vKind == 1 ? vec3(0.08,0.24,0.28) : vec3(0.08,0.08,0.08));
   vec3 lsh = vLight.xyz / vLight.w * 0.5 + 0.5;
   vec3 col = mix(deep * (0.5 + 0.5*max(uSunDir.y,0.0)), refl, clamp(fr + (vKind==2?0.35:0.1), 0.0, 1.0));
-  if(vKind==1){
-    float radius=length(vPos.xz-uPoolCenter);
+  if(vKind==1 || vKind==5){
+    vec2 d=vPos.xz-uPoolCenter; float radius=length(d);
     float rimShade=smoothstep(.03,.46,4.5-radius);
-    vec3 floorStone=vec3(.29,.335,.30)*(.85+.16*vnoise(vPos.xz*1.9));
-    vec3 submerged=mix(floorStone,vec3(.13,.25,.24),.46)*(.64+.36*rimShade);
-    col=mix(submerged,refl,fr*.84);
+    // Analytic reflections are local to the fountain: the central bowl and
+    // the east glass wall occlude the sky along the actual reflected ray.
+    if(vKind==1){
+      float tB=(1.34+.15-vPos.y)/max(.025,R.y);
+      float bowl=1.-smoothstep(1.72,1.93,length(d+R.xz*tB));
+      refl=mix(refl,vec3(.22,.23,.21),bowl);
+      if(R.x>.03){
+        vec3 hit=vPos+R*((58.-vPos.x)/R.x);
+        if(hit.z>-57. && hit.z< -12. && hit.y<96.){
+          vec2 uv=vec2(hit.z,hit.y)/vec2(2.5,3.8);
+          float panel=.79+.20*hash12(floor(uv));
+          float sill=smoothstep(.025,.095,min(fract(uv.x),fract(uv.y)));
+          refl=mix(refl,vec3(.30,.405,.48)*panel*mix(.82,1.,sill),.85*(1.-bowl));
+        }
+      }
+    }
+    vec2 tile=fract((d+g*.055)*1.5);
+    float joint=smoothstep(.012,.036,min(min(tile.x,1.-tile.x),min(tile.y,1.-tile.y)));
+    float lightnet=sin(d.x*19.+sin(d.y*10.+t*.6)*1.7+t*.62)+sin(d.y*15.-sin(d.x*12.-t*.7)*1.85);
+    float caustic=smoothstep(1.00,1.67,lightnet)*(1.-smoothstep(.014,.064,max(fwidth(d.x),fwidth(d.y))));
+    vec3 floorStone=vec3(.265,.36,.33)*(.93+.15*vnoise(d*2.)+.19*caustic)*mix(.93,1.,joint);
+    vec3 submerged=floorStone*(.60+.40*rimShade);
+    col=vKind==5?mix(vec3(.36,.39,.36),refl,.42+.45*fr):mix(submerged,refl,.12+.84*fr);
+    float aeration=(1.-smoothstep(.028,.19,abs(radius-2.12)))*smoothstep(.50,.75,vnoise(d*18.+t*.52));
+    col+=.13*vec3(.84,.91,.89)*aeration;
   }
   vec3 H = normalize(uSunDir + V);
   col += uSunCol * pow(max(dot(n, H), 0.0), 220.0) * (vKind==1?.69:3.0);
   if(vKind == 0){ float foam = smoothstep(0.72, 0.9, fbm(vPos.xz*0.6 + vec2(t*0.2, 0.0))); col += vec3(0.5)*foam*0.25; }
   col = applyFog(col, vPos);
-  fragColor = vec4(grade(col), vKind == 0 ? 1.0 : (vKind == 1 ? 0.88 : alpha * (0.35 + 0.6*fr)));
+  fragColor = vec4(grade(col), vKind == 0 ? 1.0 : (vKind == 5 ? .66 : vKind == 1 ? .94 : alpha * (0.35 + 0.6*fr)));
 }
 )";
 
@@ -2197,11 +2244,17 @@ static void buildFountain(float cx, float cz) {
     world.pools.push_back({cx, cz, rIn, SH + 0.05f});
     // centre sculpture: pedestal, bowl, spout
     Col stone = hexc(0xb5ab96);
-    SM.cylinder(frame(cx, SH, cz, 0), 0.8f, 1.1f, 12, stone, MAT_GRANITE);
-    SM.cylinder(frame(cx, SH + 1.1f, cz, 0), 0.6f, 0.25f, 32, stone, MAT_GRANITE, true, 1.9f);
-    SM.cylinder(frame(cx, SH+1.35f, cz, 0),1.9f,.082f,32,shade(stone,.84f),MAT_GRANITE,false);
-    SM.cylinder(frame(cx, SH+1.432f, cz, 0),1.9f,.038f,32,stone,MAT_GRANITE,true,1.866f);
-    SM.cylinder(frame(cx, SH + 1.47f, cz, 0), 0.25f, 0.9f, 8, stone, MAT_GRANITE, true, 0.12f);
+    auto course=[&](float y,float h,float r,float rTop,float light,int segments){
+        SM.cylinder(frame(cx,SH+y,cz,0),r,h,segments,shade(stone,light),MAT_BASINSTONE,true,rTop);
+    };
+    course(.015f,.37f,.87f,.82f,.81f,32);course(.385f,.055f,.82f,.76f,.85f,32);
+    course(.44f,.56f,.76f,.72f,.89f,32);course(1.f,.10f,.72f,.82f,.84f,32);
+    course(1.10f,.235f,.82f,1.87f,.91f,48);course(1.335f,.086f,1.87f,1.90f,.83f,48);
+    course(1.421f,.042f,1.90f,1.88f,1.02f,48);
+    WM.cylinder(frame(cx,SH+1.462f,cz,0),1.824f,.004f,48,enc,5);
+    course(1.467f,.085f,.335f,.282f,.84f,24);course(1.552f,.68f,.254f,.142f,.93f,24);
+    course(2.232f,.098f,.142f,.135f,.82f,24);
+    SM.cylinder(frame(cx,SH+2.33f,cz,0),.128f,.036f,20,hexc(0x736d59),MAT_METAL,true,.118f);
     world.addBox(cx, cz, 0, 0.8f, 0.8f, SH, SH + 1.1f, SURF_CONCRETE);
     world.addBox(cx, cz, 0, 1.3f, 1.3f, SH + 1.1f, SH + 1.47f, SURF_CONCRETE);
     // A narrow clear core and a few broken overflow rivulets live in the
@@ -2228,11 +2281,11 @@ static void buildFountain(float cx, float cz) {
     };
     stream(V3(cx,SH+2.35f,cz),V3(cx+.035f,SH+4.f,cz+.014f),.088f,.024f,3,111);
     for(int i=0;i<17;i++){
-        float a=(i+.45f*hashf(i,5,4))*TAU/17;
+        float a=(i+.17f*hashf(i,5,4))*TAU/17;
         V3 side(std::sin(a),0,std::cos(a));
         stream(V3(cx,SH+1.46f,cz)+side*1.86f,
                V3(cx,top-.12f,cz)+side*(2.03f+.18f*hashf(i,3,8)),
-               .023f+.017f*hashf(i,1,7),.018f,4,13*i);
+               .018f+.015f*hashf(i,1,7),.011f,4,13*i);
     }
     emitters.push_back({V3(cx, SH + 2.35f, cz), V3(0, 1, 0), EM_FOUNTAIN, 240.f});
     emitters.push_back({V3(cx, SH + 1.5f, cz), V3(0, 1, 0), EM_POOLSPLASH, 90.f});
@@ -4015,12 +4068,19 @@ static void drawBoard(MeshBuilder& mb, const M4& B) {
             // Mirrored wheel axis: both outer faces carry a recessed bearing
             // and axle nut. The earlier tubes were offset to the same side.
             M4 W=B*mTranslate(V3(.065f*side,-.068f,cz))*mRotZ(-side*PI*.5f);
-            mb.cylinder(W,.023f,.004f,16,shade(wheel,.82f),MAT_PLAIN,true,.028f);
+            mb.cylinder(W,.023f,.004f,12,shade(wheel,.82f),MAT_PLAIN,true,.028f);
             mb.cylinder(W*mTranslate(V3(0,.004f,0)),.028f,.024f,16,wheel,MAT_PLAIN,false);
             mb.cylinder(W*mTranslate(V3(0,.028f,0)),.028f,.004f,16,shade(wheel,.86f),MAT_PLAIN,true,.024f);
             mb.cylinder(W*mTranslate(V3(0,.032f,0)),.013f,.0015f,12,hexc(0x4e5050),MAT_METAL);
             mb.cylinder(W*mTranslate(V3(0,.0335f,0)),.0075f,.0025f,6,hexc(0x98938a),MAT_METAL);
-            for(int end:{-1,1})mb.cylinder(B*mTranslate(V3(.023f*side,.0036f,cz+.031f*end)),.0043f,.001f,6,hexc(0x716e67),MAT_METAL);
+            // Flush mounting heads expose a single disk; sidewalls and
+            // bottom caps would be buried in the griptape.
+            for(int end:{-1,1}){
+                uint32_t first=(uint32_t)mb.v.size(); V3 n=xDir(B,V3(0,1,0));
+                for(int j=0;j<6;j++){float a=j*TAU/6;
+                    mb.vert(xPoint(B,V3(.023f*side+.0043f*std::sin(a),.0046f,cz+.031f*end+.0043f*std::cos(a))),n,hexc(0x716e67),MAT_METAL);}
+                for(uint32_t j=1;j<5;j++)mb.idx.insert(mb.idx.end(),{first,first+j,first+j+1});
+            }
         }
     }
     // stripe on the bottom
