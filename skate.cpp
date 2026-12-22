@@ -567,7 +567,11 @@ float shadowAt(vec3 n){
   // The tighter polishing bias aliases on large near-vertical receivers.
   // Keep the conservative original bias while retaining the wider PCF kernel.
   float ndl = clamp(dot(n,uSunDir), 0.0, 1.0);
-  float bias = 0.00060 + 0.00160 * (1.0 - ndl);
+  // Thin wheel and board shadows must meet the contact surface. The caster
+  // already has slope-scaled offset; the high receiver bias is needed only
+  // on grazing facades, not on pavements where it detached the whole board.
+  float bias = mix(.00060+.00160*(1.-ndl), .000065+.00012*(1.-ndl),
+                   smoothstep(.72,.96,n.y));
   float dist = length(vPos - uCamPos);
   float r = uShadowTexel * mix(1.15, 2.15, smoothstep(18.0, 85.0, dist));
 
@@ -950,7 +954,7 @@ void main(){
   // Shadows still affect bounce lighting, but keep enough indirect light to preserve detail.
   // Authored swatches are display colors: apply irradiance in approximate
   // linear light, not directly to sRGB bytes. Open shade still sees the sky.
-  float indirectVis = mix(0.92, 1.0, sh);
+  float indirectVis = mix(mix(.86,.61,max(n.y,0.)), 1.0, sh);
   vec3 indirect = hemi * (0.80 + sideBounce) * ao * indirectVis;
   vec3 col = base * sqrt(max(indirect + uSunCol * diff * sh, vec3(0.0)));
 
@@ -5360,7 +5364,8 @@ static M4 lightMatrix(V3 focus) {
     V3 eye = focus + LIGHT.sunDir * 150.f;
     M4 view = mLookAt(eye, focus, V3(0, 1, 0));
     // snap to shadow texels to avoid shimmering
-    V3 ls = xPoint(view, focus);
+    // Snap a fixed world point, not focus (which maps to zero XY by construction).
+    V3 ls = xPoint(view, V3(0,0,0));
     float texel = 2 * R / RD.shadowRes;
     V3 snapped(std::floor(ls.x / texel) * texel, std::floor(ls.y / texel) * texel, ls.z);
     view = mTranslate(V3(snapped.x - ls.x, snapped.y - ls.y, 0)) * view;
