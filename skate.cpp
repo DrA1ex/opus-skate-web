@@ -331,7 +331,7 @@ static inline bool glyphPixel(int ch, int x, int y) {
 enum Mat : uint8_t {
     MAT_PLAIN = 0, MAT_BRICK, MAT_WINDOWS, MAT_STONEWIN, MAT_GLASSWALL, MAT_ASPHALT, MAT_SIDEWALK,
     MAT_EMISSIVE, MAT_WOOD, MAT_METAL, MAT_FOLIAGE, MAT_FENCE, MAT_SHOPGLASS, MAT_PAVERS, MAT_AWNING,
-    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT
+    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT, MAT_COURTLINE
 };
 
 struct Vtx {
@@ -875,12 +875,26 @@ void main(){
     base *= .93+.07*cos(fuv.x*13.96) - .08*vnoise(fuv*2.4);
     wrap = 0.3;
   } else if(m == 15){ wrap = 0.35; spec = 0.08; }
-  else if(m == 16){                                      // worn acrylic court over asphalt
-    vec2 p = vPos.xz;
-    float scuff = smoothstep(0.43,0.73,vnoise(p*vec2(0.7,1.6)) + 0.28*vnoise(p*0.21)-0.12);
-    float grit = (vnoise(p*19.0)-0.5) * (1.0-smoothstep(0.25,1.0,max(fwidth(p.x),fwidth(p.y))*19.0));
-    base = mix(base*1.14,vec3(0.30,0.30,0.28),scuff*0.32) + grit*0.11;
-    spec = 0.055; shin = 20.0;
+  else if(m == 16 || m == 26){                            // outdoor acrylic over coarse asphalt
+    vec2 p=vPos.xz;
+    float footprint=max(fwidth(p.x),fwidth(p.y));
+    float aggregate=(vnoise(p*26.)-.5)*(1.-smoothstep(.2,1.1,footprint*26.));
+    float chalk=vnoise(p*.49), mottling=vnoise(p*3.1);
+    // Faded iron-oxide red and faded green edges, with silica showing through.
+    vec3 surface = (m==26 || base.r>base.g) ? vec3(.55,.375,.34) : vec3(.34,.44,.385);
+    surface += (chalk-.5)*vec3(.12,.10,.08)+(mottling-.5)*.043+aggregate*.13;
+    // Open and sealed hairlines, with intermittent dusty shoulders.
+    float fissure=abs(vnoise(p*.35)+.12*mottling-.57);
+    float line=(1.-smoothstep(.002,.007+fwidth(fissure),fissure))*smoothstep(.42,.64,chalk);
+    surface*=1.-line*.36;
+    float wear=smoothstep(.48,.73,mottling*.58+chalk*.42);
+    surface=mix(surface,vec3(.52,.49,.45),wear*.24);
+    if(m==26){
+      // Painted court lines inherit the same grain; chipped areas reveal the surface.
+      float chalkPaint=.84-.23*wear-.13*line;
+      surface=mix(surface,vec3(.89,.865,.82)+aggregate*.10,chalkPaint);
+    }
+    base=surface; spec=.045; shin=21.;
   }
   else if(m == 24){                                        // exterior-grade plywood ramp skin
     vec2 p = fuv;
@@ -2133,7 +2147,7 @@ static void buildCourt() {
     auto L = [&](float ax, float az, float bx, float bz) {
         V3 a(ax, courtBase + SURFACE_STEP * 2, az), b(bx, courtBase + SURFACE_STEP * 2, bz);
         V3 d = norm(b - a), n = cross(V3(0, 1, 0), d) * 0.05f;
-        SM.quadOut(a - n, b - n, b + n, a + n, V3(0, 1, 0), line, MAT_PLAIN);
+        SM.quadOut(a - n, b - n, b + n, a + n, V3(0, 1, 0), line, MAT_COURTLINE);
     };
     L(x0 + 1.5f, z0 + 1.5f, x1 - 1.5f, z0 + 1.5f); L(x1 - 1.5f, z0 + 1.5f, x1 - 1.5f, z1 - 1.5f);
     L(x1 - 1.5f, z1 - 1.5f, x0 + 1.5f, z1 - 1.5f); L(x0 + 1.5f, z1 - 1.5f, x0 + 1.5f, z0 + 1.5f);
