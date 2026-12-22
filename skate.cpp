@@ -1632,12 +1632,12 @@ static void ledge(float cx, float cz, float rot, float hx, float hz, float y0, f
     edgeRails(cx, cz, rot, hx, hz, y0 + h, RK_LEDGE);
 }
 
-static void tree(float x, float z, float y0, float scale = 1.f) {
+static void tree(float x, float z, float y0, float scale = 1.f, bool streetPit = true) {
     Rng r((uint32_t)(x * 131 + z * 71 + 999));
-    SM.boxAA(V3(x - 0.75f, y0 - 0.02f, z - 0.75f), V3(x + 0.75f, y0 + 0.02f, z + 0.75f), hexc(0x4a3b2c), MAT_CONCRETE, 4);
+    if (streetPit) SM.boxAA(V3(x - 0.75f, y0 - 0.02f, z - 0.75f), V3(x + 0.75f, y0 + 0.02f, z + 0.75f), hexc(0x4a3b2c), MAT_CONCRETE, 4);
     float th = 2.6f * scale;
     SM.cylinder(frame(x, y0, z, 0), 0.12f * scale, th, 7, hexc(0x4d3d30), MAT_PLAIN, false, 0.08f * scale);
-    world.addBox(x, z, 0, 0.14f, 0.14f, y0, y0 + th + 2.f, SURF_WOOD, false);
+    if (streetPit) world.addBox(x, z, 0, 0.14f, 0.14f, y0, y0 + th + 2.f, SURF_WOOD, false);
     // Each crown sits on a visible limb. Smaller outboard sprays break the
     // old four-ball silhouette; shadows follow the real mesh without alpha blending.
     float turn=r.range(0,TAU);
@@ -1672,6 +1672,7 @@ static void tree(float x, float z, float y0, float scale = 1.f) {
             }
         }
     }
+    if (!streetPit) return;     // Existing court fence already blocks the trunk.
     // low iron tree-pit guard (grindable, NYC classic)
     float g = 0.8f, gy = y0 + 0.42f;
     V3 p[4] = {V3(x - g, gy, z - g), V3(x + g, gy, z - g), V3(x + g, gy, z + g), V3(x - g, gy, z + g)};
@@ -2285,13 +2286,21 @@ static void chainFence(V3 a, V3 b, float h) {
     V3 d = b - a; float L = lenXZ(d);
     V3 dir = d / std::max(L, 1e-4f), n = cross(V3(0, 1, 0), dir);
     V3 A = a, B = b, Bt = b + V3(0, h, 0), At = a + V3(0, h, 0);
-    SM.quadOut(A, B, Bt, At, n, hexc(0x9ea4a8), MAT_FENCE);
+    SM.quadOut(A, B, Bt, At, n, hexc(0x586158), MAT_FENCE);
     int posts = std::max(1, (int)(L / 3.0f));
     for (int i = 0; i <= posts; i++) {
         V3 p = a + d * ((float)i / posts);
         SM.cylinder(frame(p.x, p.y, p.z, 0), 0.045f, h + 0.05f, 6, hexc(0x8a9094), MAT_METAL);
     }
-    SM.limb(At, Bt, 0.05f, 0.05f, V3(0, 1, 0), hexc(0x8a9094), MAT_METAL);
+    // Galvanised tubular rails and darkened tension bands give the eye
+    // a stable silhouette where individual wire diamonds become subpixel.
+    SM.limb(At, Bt, .055f, .055f, V3(0, 1, 0), hexc(0xb4b7a9), MAT_METAL);
+    V3 lift(0,.27f,0);
+    SM.limb(A+lift, B+lift, .033f, .033f, V3(0,1,0), hexc(0x646b63), MAT_METAL);
+    for (int end=0; end<2; ++end) {
+        V3 p=end?B:A, strap=p+dir*(end?-.14f:.14f)+n*.025f;
+        SM.limb(strap+lift,strap+V3(0,h-.09f,0),.022f,.022f,dir,hexc(0x9f9e8d),MAT_METAL);
+    }
     V3 m = (a + b) * 0.5f;
     world.addBox(m.x, m.z, std::atan2(dir.x, dir.z), 0.06f, L * 0.5f, a.y - 0.3f, a.y + h, SURF_METAL, false);
 }
@@ -2341,6 +2350,11 @@ static void buildCourt() {
     chainFence(V3(x1 + 0.5f, fy, 33.5f), V3(x1 + 0.5f, fy, z1 + 0.5f), fh);
     chainFence(V3(x1 + 0.5f, fy, z1 + 0.5f), V3(x0 - 0.5f, fy, z1 + 0.5f), fh);
     chainFence(V3(x0 - 0.5f, fy, z1 + 0.5f), V3(x0 - 0.5f, fy, z0 - 0.5f), fh);
+    // Volunteers growing along the two closed fence runs: trunks stay on
+    // the existing solid boundary, clear of gates, rails and the ramps.
+    tree(x1 + .5f, 40.f, SH, 1.52f, false);
+    tree(x1 + .5f, 25.f, SH, 1.34f, false);
+    tree(x0 - .5f, 38.f, SH, 1.12f, false);
     signBoard(V3(-33, SH + 3.2f, z0 - 0.62f), V3(-1, 0, 0), V3(0, 1, 0), V3(0, 0, -1), 5.4f, 0.55f, "THE CAGE", hexc(0x1f6b3a), C_WHITE, false);
     hoop(-33, 17.0f, 0);
     // skater corner of the court: quarter pipe, funbox, flat bar, kicker
