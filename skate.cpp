@@ -1678,17 +1678,48 @@ static void manhole(float x, float z, bool steam) {
 static void carGeom(MeshBuilder& mb, const M4& F, int type, Col body, float brake = 0) {
     float L = type == 3 ? 2.6f : 2.45f, Wd = 0.95f;
     float bodyTop = type == 3 ? 1.9f : 0.95f;
-    mb.box(F * mTranslate(V3(0, (0.3f + bodyTop) * 0.5f, 0)), V3(Wd, (bodyTop - 0.3f) * 0.5f, L), body, MAT_PAINTED);
-    mb.box(F * mTranslate(V3(0, 0.36f, 0)), V3(Wd + 0.02f, 0.06f, L + 0.04f), hexc(0x2a2a2a), MAT_PLAIN);   // bumpers/rocker
-    if (type != 3) {
-        mb.box(F * mTranslate(V3(0, 1.22f, -0.15f)), V3(Wd * 0.9f, 0.27f, 1.15f), body, MAT_PAINTED);
-        mb.box(F * mTranslate(V3(0, 1.2f, -0.15f)), V3(Wd * 0.92f, 0.2f, 1.1f), hexc(0x1d2630), MAT_PAINTED, 1 | 2 | 16 | 32);
-    } else {
-        mb.box(F * mTranslate(V3(0, 1.45f, 1.9f)), V3(Wd * 0.95f, 0.25f, 0.72f), hexc(0x1d2630), MAT_PAINTED, 16 | 1 | 2);
+    auto panel=[&](V3 a,V3 b,V3 c,V3 d,V3 normal,Col color,uint8_t material){
+        mb.quadOut(xPoint(F,a),xPoint(F,b),xPoint(F,c),xPoint(F,d),xDir(F,normal),color,material);
+    };
+    if(type==3){
+        mb.box(F*mTranslate(V3(0,(.30f+bodyTop)*.5f,0)),V3(Wd,(bodyTop-.30f)*.5f,L),body,MAT_PAINTED);
+        mb.box(F*mTranslate(V3(0,1.45f,1.9f)),V3(Wd*.95f,.25f,.72f),hexc(0x27343b),MAT_PAINTED,16|1|2);
+    }else{
+        // A separate belt line, tapered ends and sloped pillars keep the taxi,
+        // station sedan and town car readable in profile at street distance.
+        const float z[]={-L,-L+.22f,-1.30f,1.09f,L-.24f,L};
+        const float y[]={.75f,.88f,.95f,.94f,.82f,.72f};
+        const float w[]={.80f,.92f,Wd,Wd,.92f,.80f};
+        for(int i=0;i<5;i++){
+            int j=i+1;
+            panel(V3(-w[i],y[i],z[i]),V3(w[i],y[i],z[i]),V3(w[j],y[j],z[j]),V3(-w[j],y[j],z[j]),V3(0,1,0),body,MAT_PAINTED);
+            for(int s:{-1,1})
+                panel(V3(s*w[i],y[i],z[i]),V3(s*w[j],y[j],z[j]),V3(s*(w[j]-.045f),.34f,z[j]),V3(s*(w[i]-.045f),.34f,z[i]),V3(s,0,0),body,MAT_PAINTED);
+        }
+        for(int end:{0,5})
+            panel(V3(-w[end],y[end],z[end]),V3(w[end],y[end],z[end]),V3(w[end]-.045f,.34f,z[end]),V3(-w[end]+.045f,.34f,z[end]),V3(0,0,end?1:-1),shade(body,.92f),MAT_PAINTED);
+        const float fw=.894f,rw=.739f,sy=.947f,ty=1.48f;
+        const Col glass=hexc(0x35444a);
+        for(int s:{-1,1}){
+            panel(V3(s*fw,sy,-1.38f),V3(s*rw,ty,-.85f),V3(s*rw,ty,.39f),V3(s*fw,sy,1.06f),V3(s,0,0),glass,MAT_PAINTED);
+            for(float q:{-.83f,-.15f,.41f}){
+                float foot=q<-.8f?-1.35f:(q>.4f?1.03f:-.15f);
+                panel(V3(s*(fw+.006f),sy,foot-.035f),V3(s*(rw+.006f),ty,q-.035f),V3(s*(rw+.006f),ty,q+.035f),V3(s*(fw+.006f),sy,foot+.035f),V3(s,0,0),shade(body,.67f),MAT_PAINTED);
+            }
+        }
+        for(int s:{-1,1}){
+            float bottom=s<0?-1.38f:1.06f,top=s<0?-.85f:.39f;
+            panel(V3(-fw,sy,bottom),V3(fw,sy,bottom),V3(rw,ty,top),V3(-rw,ty,top),V3(0,.3f,s),glass,MAT_PAINTED);
+        }
+        mb.box(F*mTranslate(V3(0,1.492f,-.23f)),V3(rw,.015f,.64f),body,MAT_PAINTED);
     }
-    for (int i = 0; i < 4; i++) {
-        float sx = (i & 1) ? Wd * 0.92f : -Wd * 0.92f, sz = (i & 2) ? L * 0.62f : -L * 0.62f;
-        mb.box(F * mTranslate(V3(sx, 0.32f, sz)), V3(0.12f, 0.32f, 0.32f), hexc(0x111111), MAT_PLAIN);
+    for(int s:{-1,1}){
+        mb.box(F*mTranslate(V3(0,.43f,s*(L+.005f))),V3(.84f,.06f,.045f),hexc(0x3e403f),MAT_METAL);
+        for(int axle:{-1,1}){
+            M4 hub=F*mTranslate(V3(s*.82f,.311f,axle*L*.62f))*mRotZ(-s*PI/2);
+            mb.cylinder(hub,.306f,.166f,12,hexc(0x252624),MAT_PLAIN);
+            mb.cylinder(hub*mTranslate(V3(0,.167f,0)),.177f,.015f,12,hexc(0x9f9e96),MAT_METAL);
+        }
     }
     mb.box(F * mTranslate(V3(0.6f, 0.75f, L + 0.005f)), V3(0.18f, 0.07f, 0.01f), hexc(0xfff4d0), MAT_EMISSIVE);
     mb.box(F * mTranslate(V3(-0.6f, 0.75f, L + 0.005f)), V3(0.18f, 0.07f, 0.01f), hexc(0xfff4d0), MAT_EMISSIVE);
