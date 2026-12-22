@@ -3628,7 +3628,12 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
         M4 F=mBasis(WD(fside),WD(V3(0,1,0)),WD(fdir),W(fc));
         if(close){
             garment(mb,F*mScale(V3(s,s,s)),{{-.048f,.057f,.142f,.003f},{-.026f,.066f,.153f,0}},shade(o.shoes,.73f),MAT_CLOTH);
-            garment(mb,F*mScale(V3(s,s,s)),{{-.027f,.065f,.148f,0},{.010f,.063f,.14f,0},{.053f,.046f,.075f,-.044f}},o.shoes,MAT_CLOTH);
+            M4 upper=F*mScale(V3(s,s,s));
+            garment(mb,upper,{{-.027f,.065f,.148f,0},{.010f,.063f,.14f,0},{.053f,.046f,.075f,-.044f}},o.shoes,MAT_CLOTH);
+            garment(mb,upper,{{.014f,.049f,.057f,-.065f},{.068f,.047f,.052f,-.066f}},
+                    shade(o.shoes,.73f),MAT_CLOTH);
+            for(int j=0;j<3;++j)mb.box(upper*mTranslate(V3(0,.039f-j*.005f,-.009f+j*.018f)),
+                V3(.038f,.003f,.003f),shade(o.shoes,.83f),MAT_CLOTH);
         } else mb.box(F,V3(.065f*s,.05f*s,.155f*s),o.shoes,MAT_CLOTH);
     }
     M4 hips=mBasis(WD(left),WD(V3(0,1,0)),WD(xDir(Rp,V3(-1,0,0))),W(pel));
@@ -3691,11 +3696,23 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
 
 // Skateboard in board space: deck top centre at origin, nose +Z
 static void drawBoard(MeshBuilder& mb, const M4& B) {
-    Col grip = hexc(0x222222), deck = hexc(0xd8402a), truck = hexc(0xb8bcc0), wheel = hexc(0xf0ead8);
-    mb.box(B * mTranslate(V3(0, -0.009f, 0)), V3(0.105f, 0.009f, 0.3f), deck, MAT_PAINTED, 63, &grip);
+    Col grip=hexc(0x30302d), ply=hexc(0xb28a5c), truck=hexc(0xa6a7a5), wheel=hexc(0xe0cfa8);
+    // Longitudinal sections roll up at the kicks; the ply edge follows the
+    // same contour as the grip surface instead of three intersecting boxes.
+    const float z[]={-.45f,-.427f,-.366f,-.284f,0,.284f,.366f,.427f,.45f};
+    const float w[]={.026f,.077f,.099f,.104f,.105f,.104f,.099f,.077f,.026f};
+    const float y[]={.040f,.037f,.021f,0,0,0,.021f,.037f,.040f};
+    auto point=[&](int i,int edge,bool top){return xPoint(B,V3(edge*w[i],y[i]+(edge?.005f:0)-(top?0:.014f),z[i]));};
+    for(int i=0;i<8;i++){
+        for(int edge:{-1,1}){
+            mb.quadOut(point(i,0,true),point(i,edge,true),point(i+1,edge,true),point(i+1,0,true),xDir(B,V3(0,1,0)),grip,MAT_PLAIN);
+            mb.quadOut(point(i,edge,true),point(i,edge,false),point(i+1,edge,false),point(i+1,edge,true),xDir(B,V3(edge,0,0)),ply,MAT_WOOD);
+        }
+        mb.quadOut(point(i,-1,false),point(i,1,false),point(i+1,1,false),point(i+1,-1,false),xDir(B,V3(0,-1,0)),hexc(0xab4939),MAT_PAINTED);
+    }
+    for(int end:{0,8})mb.quadOut(point(end,-1,true),point(end,1,true),point(end,1,false),point(end,-1,false),xDir(B,V3(0,0,end?1:-1)),ply,MAT_WOOD);
     for (int sg = -1; sg <= 1; sg += 2) {
-        M4 K = B * mTranslate(V3(0, -0.009f, sg * 0.3f)) * mRotX(-sg * 0.33f) * mTranslate(V3(0, 0, sg * 0.075f));
-        mb.box(K, V3(0.1f, 0.009f, 0.078f), deck, MAT_PAINTED, 63, &grip);
+        // Trucks and wheels rotate with the board through flips.
         mb.box(B * mTranslate(V3(0, -0.04f, sg * 0.22f)), V3(0.02f, 0.022f, 0.035f), truck, MAT_METAL);
         mb.box(B * mTranslate(V3(0, -0.062f, sg * 0.22f)), V3(0.085f, 0.012f, 0.014f), truck, MAT_METAL);
         for (int sx = -1; sx <= 1; sx += 2)
@@ -4047,7 +4064,9 @@ static void drawNpcs(MeshBuilder& mb, V3 cam) {
             walkPose(p, 0, 0);
             p.handL = V3(-0.3f, 1.2f, 0.5f); p.handR = V3(-0.3f, 1.2f, -0.5f);
         } else walkPose(p, n.phase, n.speed);
-        drawHuman(mb, M, p, n.outfit);
+        // Use the articulated profile for sidewalk neighbours, not every
+        // distant figure in the city. Both levels share the exact same pose.
+        drawHuman(mb, M, p, n.outfit, dot(n.pos-cam,n.pos-cam)<13.f*13.f);
     }
 }
 
