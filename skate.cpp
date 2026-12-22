@@ -3406,8 +3406,31 @@ static V3 ikJoint(V3 a, V3 target, float l1, float l2, V3 hint, V3& end) {
     return a + dn * x + hp * h;
 }
 
+// Near-camera character uses indexed elliptical cross sections. The shared pose and
+// IK still drive it; distant pedestrians retain their original inexpensive silhouette.
+struct GarmentRing { float y, w, d, z; };
+static void garment(MeshBuilder& mb, const M4& xf, std::initializer_list<GarmentRing> rings, Col c, uint8_t mat) {
+    constexpr int sides=8;
+    static const float X[sides]={0,.7071f,1,.7071f,0,-.7071f,-1,-.7071f};
+    static const float Z[sides]={1,.7071f,0,-.7071f,-1,-.7071f,0,.7071f};
+    uint32_t first=(uint32_t)mb.v.size();
+    int row=0;
+    for (const auto& k : rings) {
+        for (int j=0;j<sides;j++) {
+            V3 pos(X[j]*k.w,k.y,k.z+Z[j]*k.d);
+            mb.vert(xPoint(xf,pos),norm(xDir(xf,V3(X[j]*k.d,0,Z[j]*k.w))),c,mat);
+            if(row){ uint32_t a=first+(row-1)*sides+j,b=first+(row-1)*sides+(j+1)%sides;
+                mb.idx.insert(mb.idx.end(),{a,b,b+sides,a,b+sides,a+sides}); }
+        }
+        ++row;
+    }
+    for(int j=1;j<sides-1;++j) {
+        uint32_t top=first+(row-1)*sides;
+        mb.idx.insert(mb.idx.end(),{first,first+j+1,first+j,top,top+j,top+j+1});
+    }
+}
 // Draw a figure. M maps character space to world. Pose values are in character space (metres, unscaled).
-static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit& o) {
+static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit& o, bool close = false) {
     float s = o.height;
     auto W = [&](V3 v) { return xPoint(M, v); };
     auto WD = [&](V3 v) { return xDir(M, v); };
@@ -3417,6 +3440,15 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     M4 Rt = mRotY(p.pelvisYaw + p.twist) * mRotZ(p.lean) * mRotX(p.side);
     V3 tUp = xDir(Rt, V3(0, 1, 0)), tLeft = xDir(Rt, V3(0, 0, 1)), tFwd = xDir(Rt, V3(-1, 0, 0));
     float legW = o.baggy ? 0.2f : 0.15f;
+    auto segment=[&](V3 a,V3 b,float w,float d,V3 lateral,Col c,uint8_t mat,float start,float mid,float finish){
+        if(!close){mb.limb(a,b,w,d,lateral,c,mat);return;}
+        V3 dy=b-a; float l=len(dy);
+        if(l<1e-5f)return;
+        V3 y=dy/l, x=lateral-y*dot(y,lateral);
+        if(len(x)<1e-4f)x=cross(y,std::fabs(y.y)<0.9f?V3(0,1,0):V3(1,0,0));
+        x=norm(x); w*=0.5f;d*=0.5f;
+        garment(mb,mBasis(x,y,cross(x,y),a),{{-l*.035f,w*start,d*start,0},{l*.43f,w*mid,d*mid,0},{l*1.035f,w*finish,d*finish,0}},c,mat);
+    };
     // legs
     for (int k = 0; k < 2; k++) {
         float sg = k == 0 ? 1.f : -1.f;
@@ -3426,18 +3458,27 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
         V3 end;
         V3 hint = p.kneeHint + left * (0.25f * sg);
         V3 knee = ikJoint(hip, ankle, 0.44f * s, 0.44f * s, hint, end);
-        mb.limb(W(hip), W(knee), legW * s, legW * s, WD(left), o.pants, MAT_CLOTH);
-        mb.limb(W(knee), W(end), (legW - 0.02f) * s, (legW - 0.02f) * s, WD(left), o.pants, MAT_CLOTH);
+        segment(W(hip),W(knee),legW*s,legW*s,WD(left),o.pants,MAT_CLOTH,1.14f,1.13f,.90f);
+        segment(W(knee),W(end),(legW-.02f)*s,(legW-.02f)*s,WD(left),o.pants,MAT_CLOTH,1.02f,.96f,.80f);
         float fy = k == 0 ? p.footYawL : p.footYawR;
         V3 fdir(-std::cos(fy), 0, std::sin(fy));
         V3 fside = cross(V3(0, 1, 0), fdir);
         V3 fc = end + V3(0, -0.04f * s, 0) + fdir * (0.07f * s);
-        mb.box(mBasis(WD(fside), WD(V3(0, 1, 0)), WD(fdir), W(fc)), V3(0.065f * s, 0.05f * s, 0.155f * s), o.shoes, MAT_CLOTH);
+        M4 F=mBasis(WD(fside),WD(V3(0,1,0)),WD(fdir),W(fc));
+        if(close){
+            garment(mb,F*mScale(V3(s,s,s)),{{-.048f,.057f,.142f,.003f},{-.026f,.066f,.153f,0}},shade(o.shoes,.73f),MAT_CLOTH);
+            garment(mb,F*mScale(V3(s,s,s)),{{-.027f,.065f,.148f,0},{.010f,.063f,.14f,0},{.053f,.046f,.075f,-.044f}},o.shoes,MAT_CLOTH);
+        } else mb.box(F,V3(.065f*s,.05f*s,.155f*s),o.shoes,MAT_CLOTH);
     }
-    // hips + torso
-    mb.box(mBasis(WD(left), WD(V3(0, 1, 0)), WD(xDir(Rp, V3(-1, 0, 0))), W(pel)), V3(0.19f * s, 0.1f * s, 0.13f * s), o.pants, MAT_CLOTH);
-    V3 chestC = pel + tUp * (0.3f * s);
-    mb.box(mBasis(WD(tLeft), WD(tUp), WD(tFwd), W(chestC)), V3(0.2f * s, 0.26f * s, 0.125f * s), o.shirt, MAT_CLOTH);
+    M4 hips=mBasis(WD(left),WD(V3(0,1,0)),WD(xDir(Rp,V3(-1,0,0))),W(pel));
+    M4 shirt=mBasis(WD(tLeft),WD(tUp),WD(tFwd),W(pel+tUp*(.3f*s)));
+    if(close){
+        garment(mb,hips*mScale(V3(s,s,s)),{{-.103f,.162f,.121f,-.005f},{.025f,.185f,.13f,0},{.10f,.151f,.112f,0}},o.pants,MAT_CLOTH);
+        garment(mb,shirt*mScale(V3(s,s,s)),{{-.258f,.18f,.128f,0},{-.20f,.172f,.12f,-.01f},{.055f,.19f,.14f,.011f},{.18f,.202f,.132f,.005f},{.25f,.082f,.08f,0}},o.shirt,MAT_CLOTH);
+    }else{
+        mb.box(hips,V3(.19f*s,.1f*s,.13f*s),o.pants,MAT_CLOTH);
+        mb.box(shirt,V3(.2f*s,.26f*s,.125f*s),o.shirt,MAT_CLOTH);
+    }
     V3 neck = pel + tUp * (0.56f * s);
     // head
     M4 Rh = Rt * mRotY(p.headYaw) * mRotZ(p.headPitch);
@@ -3445,10 +3486,19 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     V3 headC = neck + hUp * (0.14f * s);
     mb.limb(W(neck - tUp * 0.02f), W(neck + hUp * 0.06f * s), 0.08f * s, 0.08f * s, WD(tLeft), o.skin, MAT_SKIN);
     M4 HB = mBasis(WD(hLeft), WD(hUp), WD(hFwd), W(headC));
-    mb.box(HB, V3(0.1f * s, 0.12f * s, 0.11f * s), o.skin, MAT_SKIN);
+    if(close){
+        M4 H=HB*mScale(V3(s,s,s));
+        garment(mb,H,{{-.122f,.053f,.070f,.012f},{-.073f,.079f,.092f,.011f},{.027f,.096f,.104f,0},{.098f,.086f,.093f,-.005f}},o.skin,MAT_SKIN);
+        mb.sphere(H*mTranslate(V3(0,.002f,.104f)),V3(.018f,.024f,.018f),6,4,o.skin,MAT_SKIN);
+        for(int side:{-1,1})mb.sphere(H*mTranslate(V3(.093f*side,.010f,-.009f)),V3(.016f,.026f,.017f),6,4,o.skin,MAT_SKIN);
+    } else mb.box(HB, V3(0.1f * s, 0.12f * s, 0.11f * s), o.skin, MAT_SKIN);
     mb.box(HB * mTranslate(V3(0.035f * s, 0.025f * s, 0.112f * s)), V3(0.018f * s, 0.012f * s, 0.004f * s), hexc(0x151515), MAT_PLAIN);
     mb.box(HB * mTranslate(V3(-0.035f * s, 0.025f * s, 0.112f * s)), V3(0.018f * s, 0.012f * s, 0.004f * s), hexc(0x151515), MAT_PLAIN);
-    if (o.hat_ == 0) {
+    if(close && (o.hat_==1||o.hat_==2)){
+        M4 H=HB*mScale(V3(s,s,s)); float dir=o.hat_==1?1.f:-1.f;
+        garment(mb,H,{{.065f,.101f,.116f,0},{.101f,.104f,.115f,0},{.145f,.079f,.081f,-.005f},{.153f,.031f,.033f,-.008f}},o.hat,MAT_CLOTH);
+        mb.sphere(H*mTranslate(V3(0,.078f,.121f*dir)),V3(.087f,.011f,.093f),8,4,shade(o.hat,.85f),MAT_CLOTH);
+    }else if (o.hat_ == 0) {
         mb.box(HB * mTranslate(V3(0, 0.1f * s, -0.01f * s)), V3(0.105f * s, 0.035f * s, 0.115f * s), o.hair, MAT_CLOTH);
     } else if (o.hat_ == 3) {
         mb.box(HB * mTranslate(V3(0, 0.1f * s, -0.005f * s)), V3(0.11f * s, 0.06f * s, 0.12f * s), o.hat, MAT_CLOTH);
@@ -3465,10 +3515,10 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
         V3 hint = k == 0 ? p.elbowHintL : p.elbowHintR;
         V3 end;
         V3 elbow = ikJoint(sh, hand, 0.29f * s, 0.27f * s, hint, end);
-        mb.limb(W(sh), W(elbow), 0.12f * s, 0.12f * s, WD(tFwd), o.shirt, MAT_CLOTH);
-        mb.limb(W(elbow), W(end), 0.085f * s, 0.085f * s, WD(tFwd), o.longSleeves ? o.shirt : o.skin, o.longSleeves ? MAT_CLOTH : MAT_SKIN);
+        segment(W(sh),W(elbow),.12f*s,.12f*s,WD(tFwd),o.shirt,MAT_CLOTH,1.26f,1.21f,1.05f);
+        segment(W(elbow),W(end),.085f*s,.085f*s,WD(tFwd),o.longSleeves?o.shirt:o.skin,o.longSleeves?MAT_CLOTH:MAT_SKIN,1.02f,1.06f,.72f);
         V3 hd = norm(end - elbow);
-        mb.limb(W(end), W(end + hd * (0.09f * s)), 0.08f * s, 0.05f * s, WD(tFwd), o.skin, MAT_SKIN);
+        segment(W(end),W(end+hd*(.09f*s)),.08f*s,.05f*s,WD(tFwd),o.skin,MAT_SKIN,.77f,1.02f,.64f);
     }
     if (o.bag) {
         V3 bc = pel + left * (-0.26f * s) + V3(0, -0.1f * s, 0);
@@ -3508,7 +3558,7 @@ static void drawSkater(MeshBuilder& mb, const Player& pl, const Input& in) {
         p.handL = V3(-0.1f, 1.1f, 0.7f); p.handR = V3(0.1f, 1.05f, -0.7f);
         p.footL = V3(-0.1f, 0.1f, 0.35f); p.footR = V3(0.2f, 0.25f, -0.35f);
         p.headYaw = 0.2f; p.headPitch = 0.3f;
-        drawHuman(mb, M, p, PLAYER_OUTFIT);
+        drawHuman(mb, M, p, PLAYER_OUTFIT, true);
         M4 B = mTranslate(pl.boardPos + V3(0, 0.08f, 0)) * mRotY(pl.yaw + pl.boardAng * 0.5f) * mRotZ(pl.boardAng);
         drawBoard(mb, B);
         return;
@@ -3636,7 +3686,7 @@ static void drawSkater(MeshBuilder& mb, const Player& pl, const Input& in) {
     }
     M4 B = R * mTranslate(boardOff) * boardT;
     drawBoard(mb, B);
-    drawHuman(mb, R, p, PLAYER_OUTFIT);
+    drawHuman(mb, R, p, PLAYER_OUTFIT, true);
 }
 
 // ----------------------------------------------------------------------------
