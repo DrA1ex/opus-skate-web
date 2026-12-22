@@ -3521,9 +3521,9 @@ void Player::update(const Input& in, float dt) {
 static MeshBuilder DM;   // dynamic geometry, rebuilt every frame
 
 struct Outfit {
-    Col skin = hexc(0xc68a5a), shirt = hexc(0xc8302a), pants = hexc(0x2c3e66), shoes = hexc(0xe6e6e0);
+    Col skin = hexc(0xb27b58), shirt = hexc(0x9c302a), pants = hexc(0x2c3948), shoes = hexc(0xe6e6e0);
     Col hat = hexc(0x1b1b1b), hair = hexc(0x2a1a10), bagCol = hexc(0x3a2a1a);
-    int hat_ = 2;          // 0 none, 1 cap forward, 2 cap backwards, 3 beanie
+    int hat_ = 1;          // 0 none, 1 cap forward, 2 cap backwards, 3 beanie
     float height = 1.f;
     bool bag = false, longSleeves = false, baggy = true;
 };
@@ -3562,9 +3562,15 @@ static void garment(MeshBuilder& mb, const M4& xf, std::initializer_list<Garment
     uint32_t first=(uint32_t)mb.v.size();
     int row=0;
     for (const auto& k : rings) {
+        const auto& lo=rings.begin()[std::max(0,row-1)];
+        const auto& hi=rings.begin()[std::min((int)rings.size()-1,row+1)];
         for (int j=0;j<sides;j++) {
             V3 pos(X[j]*k.w,k.y,k.z+Z[j]*k.d);
-            mb.vert(xPoint(xf,pos),norm(xDir(xf,V3(X[j]*k.d,0,Z[j]*k.w))),c,mat);
+            // The profile tangent supplies the missing vertical normal of a
+            // tapered sleeve, cheek or shoe; fabric folds follow the skeleton.
+            V3 along(X[j]*(hi.w-lo.w),hi.y-lo.y,hi.z-lo.z+Z[j]*(hi.d-lo.d));
+            V3 around(Z[j]*k.w,0,-X[j]*k.d);
+            mb.vert(xPoint(xf,pos),norm(xDir(xf,cross(around,along))),c,mat);
             if(row){ uint32_t a=first+(row-1)*sides+j,b=first+(row-1)*sides+(j+1)%sides;
                 mb.idx.insert(mb.idx.end(),{a,b,b+sides,a,b+sides,a+sides}); }
         }
@@ -3593,6 +3599,15 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
         V3 y=dy/l, x=lateral-y*dot(y,lateral);
         if(len(x)<1e-4f)x=cross(y,std::fabs(y.y)<0.9f?V3(0,1,0):V3(1,0,0));
         x=norm(x); w*=0.5f;d*=0.5f;
+        if(mat==MAT_CLOTH && l>.34f*s){
+            // Small breaks at the bent knee and ankle interrupt the rigid tube.
+            garment(mb,mBasis(x,y,cross(x,y),a),{{-l*.045f,w*start,d*start,0},
+                {l*.27f,w*mid,d*mid,.009f*s},{l*.66f,w*(mid+.03f),d*mid,-.008f*s},
+                {l*.80f,w*(finish+.11f),d*(finish+.13f),.006f*s},
+                {l*.87f,w*finish,d*finish,-.004f*s},{l*.95f,w*(finish+.08f),d*(finish+.09f),0},
+                {l*1.04f,w*finish,d*finish,0}},c,mat);
+            return;
+        }
         garment(mb,mBasis(x,y,cross(x,y),a),{{-l*.035f,w*start,d*start,0},{l*.43f,w*mid,d*mid,0},{l*1.035f,w*finish,d*finish,0}},c,mat);
     };
     // legs
@@ -3620,7 +3635,7 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     M4 shirt=mBasis(WD(tLeft),WD(tUp),WD(tFwd),W(pel+tUp*(.3f*s)));
     if(close){
         garment(mb,hips*mScale(V3(s,s,s)),{{-.103f,.162f,.121f,-.005f},{.025f,.185f,.13f,0},{.10f,.151f,.112f,0}},o.pants,MAT_CLOTH);
-        garment(mb,shirt*mScale(V3(s,s,s)),{{-.258f,.18f,.128f,0},{-.20f,.172f,.12f,-.01f},{.055f,.19f,.14f,.011f},{.18f,.202f,.132f,.005f},{.25f,.082f,.08f,0}},o.shirt,MAT_CLOTH);
+        garment(mb,shirt*mScale(V3(s,s,s)),{{-.275f,.184f,.138f,0},{-.251f,.187f,.14f,-.004f},{-.225f,.173f,.128f,-.011f},{-.173f,.181f,.138f,-.013f},{-.112f,.168f,.124f,0},{.057f,.190f,.145f,.014f},{.181f,.207f,.134f,.006f},{.245f,.082f,.078f,0}},o.shirt,MAT_CLOTH);
     }else{
         mb.box(hips,V3(.19f*s,.1f*s,.13f*s),o.pants,MAT_CLOTH);
         mb.box(shirt,V3(.2f*s,.26f*s,.125f*s),o.shirt,MAT_CLOTH);
@@ -3636,6 +3651,8 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
         M4 H=HB*mScale(V3(s,s,s));
         garment(mb,H,{{-.122f,.053f,.070f,.012f},{-.073f,.079f,.092f,.011f},{.027f,.096f,.104f,0},{.098f,.086f,.093f,-.005f}},o.skin,MAT_SKIN);
         mb.sphere(H*mTranslate(V3(0,.002f,.104f)),V3(.018f,.024f,.018f),6,4,o.skin,MAT_SKIN);
+        // Hair below the cap at the nape, but leave the face and ears exposed.
+        mb.sphere(H*mTranslate(V3(0,.034f,-.055f)),V3(.092f,.086f,.061f),8,5,o.hair,MAT_CLOTH);
         for(int side:{-1,1})mb.sphere(H*mTranslate(V3(.093f*side,.010f,-.009f)),V3(.016f,.026f,.017f),6,4,o.skin,MAT_SKIN);
     } else mb.box(HB, V3(0.1f * s, 0.12f * s, 0.11f * s), o.skin, MAT_SKIN);
     mb.box(HB * mTranslate(V3(0.035f * s, 0.025f * s, 0.112f * s)), V3(0.018f * s, 0.012f * s, 0.004f * s), hexc(0x151515), MAT_PLAIN);
