@@ -868,8 +868,11 @@ void main(){
     vec2 inset = smoothstep(vec2(0.014,0.023)-fw*0.5, vec2(0.014,0.023)+fw*0.5, edge);
     float nearDetail = 1.0-smoothstep(0.35,1.0,max(fw.x,fw.y));
     float kiln = (hash12(floor(b))-0.5) * nearDetail;
-    base *= vec3(1.05,1.0,0.94) + kiln*vec3(0.31,0.27,0.18);
-    base *= 0.90 + 0.18*vnoise(vPos.xz*0.38);
+    base *= vec3(1.05,1.0,0.94) + kiln*vec3(0.15,0.14,0.10);
+    float weather=vnoise(vPos.xz*.38);
+    base *= .93+.12*weather;
+    base += vec3((vnoise(vPos.xz*22.)-.5)*.09*nearDetail);
+    base = mix(base,vec3(.44,.40,.366),.09+.14*weather);
     base = mix(base,vec3(0.34,0.30,0.26),(1.0-inset.x*inset.y)*0.78*nearDetail);
     spec = 0.045; shin = 16.0;
   } else if(m == 14){                                       // striped awning
@@ -900,15 +903,28 @@ void main(){
     base=surface; spec=.045; shin=21.;
   }
   else if(m == 24){                                        // exterior-grade plywood ramp skin
-    vec2 p = fuv;
-    float wave = vnoise(p*vec2(0.65,1.8)) * 0.38;
-    float grain = vnoise(vec2(p.x*1.1,p.y*19.0 + wave*5.0));
-    float aa = 1.0-smoothstep(0.14,0.6,fwidth(p.y*19.0));
-    vec2 q = p/vec2(2.44,1.22), e = min(fract(q),1.0-fract(q));
-    vec2 fw=max(fwidth(q),vec2(0.0001));
-    float seam=1.0-min(smoothstep(0.0,0.0018+fw.x,e.x),smoothstep(0.0,0.003+fw.y,e.y));
-    base *= 1.02 + 0.18*(grain-0.5)*aa - 0.22*seam;
-    spec=0.11; shin=32.0;
+    // Each exterior sheet has its own veneer grain, fasteners around
+    // the edge and darker water-worn joints. Filter specks at distance.
+    vec2 p=fuv, sheet=vec2(1.22,2.44), uv=p/sheet;
+    vec2 tile=floor(uv), f=fract(uv), edge=min(f,1.-f)*sheet;
+    float seed=hash12(tile), panel=min(edge.x,edge.y);
+    vec2 fw=max(fwidth(p),vec2(.0001));
+    float pixel=max(fw.x,fw.y);
+    float weather=vnoise(p*.91+seed*.4), knots=vnoise(vec2(p.x*3.7,p.y*.84)+seed*13.);
+    float ring=sin(p.x*82.+knots*13.+weather*2.);
+    float grain=ring*(1.-smoothstep(.012,.065,fw.x));
+    base=mix(base,vec3(.49,.445,.40),.28+.28*weather);
+    base*=.89+.13*seed+.14*(knots-.5)+.047*grain;
+    base*=.72+.28*smoothstep(.002,.010+pixel*.6,panel);
+    // Shoe/wheel abrasion runs down the fall line rather than changing per frame.
+    float rub=smoothstep(.38,.75,vnoise(vec2(p.x*3.9,p.y*.37)));
+    base=mix(base,vec3(.47,.415,.35),rub*.24);
+    vec2 screw=vec2(min(abs(edge.x-.027),abs(edge.y-.027)),
+                    abs(fract((edge.x<edge.y?p.y:p.x)*5.)-.5)*.2);
+    float head=(1.-smoothstep(.005,.010+pixel*.5,length(screw)))*
+               (1.-smoothstep(.009,.027,pixel));
+    base*=1.-head*.60;
+    spec=.06+.045*rub; shin=31.;
   }
   else if(m == 17){ base *= 0.85 + 0.25*fbm(fuv*1.7) ; base *= 0.95 + 0.08*vnoise(fuv*14.0); }
   else if(m == 18){ float gn = vnoise(fuv*14.0 + vPos.y*9.0); base *= 0.9 + 0.14*mix(gn, 0.5, smoothstep(0.1, 0.4, fwidth(fuv.x*14.0))); spec = 0.25; shin = 50.0; }
@@ -1443,7 +1459,7 @@ static std::vector<Lamp> lamps;
 // palette
 static const Col C_ASPHALT = hexc(0x46464a), C_SIDEWALK = hexc(0xa9a59c), C_CURB = hexc(0x8f8b84);
 static const Col C_GRANITE = hexc(0x8d8a86), C_IRON = hexc(0x1e2220), C_STEEL = hexc(0x9aa0a6);
-static const Col C_WOOD = hexc(0x8a6a48), C_PLYWOOD = hexc(0xc49a62), C_YELLOW = hexc(0xf2c318), C_WHITE = hexc(0xeeeeea);
+static const Col C_WOOD = hexc(0x8a6a48), C_PLYWOOD = hexc(0x9e8266), C_YELLOW = hexc(0xf2c318), C_WHITE = hexc(0xeeeeea);
 static const float FACADE_EPS = 0.018f;    // decals / storefront layers in front of building walls
 
 static V3 rotLocal(float rot, float lx, float lz) {   // local (x,z) offset -> world offset
@@ -1541,11 +1557,11 @@ static void quarterPipe(float cx, float cz, float rot, float hx, float R, float 
         float za = -W * 0.5f + xa, zb = -W * 0.5f + xb;
         V3 q[4] = {xPoint(F, V3(-hx, ya, za)), xPoint(F, V3(hx, ya, za)), xPoint(F, V3(hx, yb, zb)), xPoint(F, V3(-hx, yb, zb))};
         float xm = (xa + xb) * 0.5f, k = xm / std::sqrt(R * R - xm * xm);
-        SM.quadOut(q[0], q[1], q[2], q[3], xDir(F, V3(0, 1, -k)), col, MAT_WOOD);
+        SM.quadOut(q[0], q[1], q[2], q[3], xDir(F, V3(0, 1, -k)), col, MAT_PLYWOOD);
         for (int sgn = -1; sgn <= 1; sgn += 2) {
             V3 s0 = xPoint(F, V3(sgn * hx, 0, za)), s1 = xPoint(F, V3(sgn * hx, 0, zb));
             V3 t0 = xPoint(F, V3(sgn * hx, ya, za)), t1 = xPoint(F, V3(sgn * hx, yb, zb));
-            SM.quadOut(s0, s1, t1, t0, xDir(F, V3((float)sgn, 0, 0)), shade(col, 0.75f), MAT_WOOD);
+            SM.quadOut(s0, s1, t1, t0, xDir(F, V3((float)sgn, 0, 0)), shade(col, 0.75f), MAT_PLYWOOD);
         }
     }
     // back wall + deck
@@ -2116,7 +2132,7 @@ static void buildFountain(float cx, float cz) {
 
 static void buildPlaza() {
     // pavers + glass office tower on the east with a raised terrace, stairs and brick banks
-    overlay(14, -57, 58, -12, SH + SURFACE_EPS, hexc(0x9a5b47), MAT_PAVERS);
+    overlay(14, -57, 58, -12, SH + SURFACE_EPS, hexc(0x895d4d), MAT_PAVERS);
     building(58, -57, 200, -12, 96, 2, hexc(0x8899aa), 21);
     float tTop = SH + 1.05f;
     Col gran = hexc(0x9a968f), gtop = hexc(0xa8a49c);
@@ -2249,7 +2265,7 @@ static void buildCourt() {
     quarterPipe(-33, 44.9f, 0, 5.0f, 2.6f, 1.9f, 1.05f);
     {
         float cx = -33, cz = 34.5f, top = SH + 0.6f;
-        Col t = hexc(0xc9a36e);
+        Col t = hexc(0x9e8266);
         solidBox(cx, cz, 0, 1.6f, 1.3f, SH, top, hexc(0x9a7a50), MAT_WOOD, SURF_WOOD, false, &t);
         edgeRails(cx, cz, 0, 1.6f, 1.3f, top, RK_WOOD, false);
         kicker(cx, cz - 1.3f - 0.9f, 0, 1.6f, 0.9f, 0.6f);
