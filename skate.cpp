@@ -1041,18 +1041,23 @@ layout(location=1) in vec3 aNrm;
 layout(location=2) in vec3 aCol;
 layout(location=3) in float aMat;
 uniform mat4 uVP; uniform float uTime; uniform mat4 uLightVP;
-out vec3 vPos; out vec3 vCol; flat out int vKind; out vec4 vLight;
+out vec3 vPos; out vec3 vCol; out vec3 vFlowN; flat out int vKind; out vec4 vLight;
 void main(){
   vec3 p = aPos; vKind = int(aMat+0.5);
   if(vKind == 0){
     p.y += 0.12*sin(p.x*0.35 + uTime*1.3) + 0.08*sin(p.z*0.5 - uTime*1.7 + p.x*0.2);
+  }
+  vFlowN = aNrm;
+  if(vKind>=3){
+    float amp=aCol.r*.021;
+    p.xz+=amp*vec2(sin(p.y*8.-uTime*7.+aCol.g*3.),cos(p.y*11.-uTime*9.));
   }
   vPos = p; vCol = aCol; vLight = uLightVP * vec4(p,1.0);
   gl_Position = uVP * vec4(p, 1.0);
 }
 )";
 static const char* WATER_FS_MAIN = R"(
-in vec3 vPos; in vec3 vCol; flat in int vKind; in vec4 vLight;
+in vec3 vPos; in vec3 vCol; in vec3 vFlowN; flat in int vKind; in vec4 vLight;
 uniform sampler2D uReflTex; uniform vec2 uViewport; uniform int uHasRefl; uniform vec2 uPoolCenter;
 out vec4 fragColor;
 vec2 waveGrad(vec2 p, float t, float k){
@@ -1070,6 +1075,18 @@ void main(){
   float t = uTime;
   vec2 g;
   float alpha = 1.0;
+  if(vKind>=3){
+    // A coherent stream is visible even on the first frame; the existing
+    // particle emitter adds the droplets and spray breaking away from it.
+    vec3 n=normalize(vFlowN);
+    float bands=.5+.5*sin(vPos.y*21.+(vKind==3?-8.:11.)*t+vCol.g*6.);
+    n=normalize(n+vec3(.11*bands,.13*bands,.06));
+    vec3 V=normalize(uCamPos-vPos), R=reflect(-V,n);
+    float edge=pow(1.-abs(dot(V,n)),2.);
+    vec3 tint=mix(skyColor(R),vec3(.84,.88,.89),.30+.24*bands);
+    fragColor=vec4(grade(applyFog(tint,vPos)),.48+.38*edge+.08*bands);
+    return;
+  }
   if(vKind == 0) g = waveGrad(vPos.xz, t, 0.9);
   else if(vKind == 1){
     vec2 d = vPos.xz - uPoolCenter; float r = length(d);
@@ -2160,6 +2177,36 @@ static void buildFountain(float cx, float cz) {
     SM.cylinder(frame(cx, SH + 1.47f, cz, 0), 0.25f, 0.9f, 8, stone, MAT_GRANITE, true, 0.12f);
     world.addBox(cx, cz, 0, 0.8f, 0.8f, SH, SH + 1.1f, SURF_CONCRETE);
     world.addBox(cx, cz, 0, 1.3f, 1.3f, SH + 1.1f, SH + 1.47f, SURF_CONCRETE);
+    // A narrow clear core and a few broken overflow rivulets live in the
+    // existing transparent water pass. They have no collision or emitter state.
+    auto stream=[&](V3 from,V3 to,float startR,float endR,int kind,int seed){
+        const int M=7,H=8;
+        uint32_t first=(uint32_t)WM.v.size();
+        V3 travel=to-from, axis=norm(travel);
+        V3 side=norm(cross(axis,V3(1,0,0))), other=cross(axis,side);
+        for(int j=0;j<=H;j++){
+            float u=(float)j/H, rad=startR+(endR-startR)*u;
+            V3 center=from+travel*u;
+            if(kind==4) center.y+=(1-u)*u*.42f;
+            for(int i=0;i<M;i++){
+                float a=TAU*i/M;
+                V3 outward=side*std::cos(a)+other*std::sin(a);
+                WM.vert(center+outward*rad,outward,Col((int)(u*248),seed%255,235),kind);
+            }
+        }
+        for(int j=0;j<H;j++)for(int i=0;i<M;i++){
+            uint32_t a=first+j*M+i,b=first+j*M+(i+1)%M;
+            WM.idx.insert(WM.idx.end(),{a,b,b+M,a,b+M,a+M});
+        }
+    };
+    stream(V3(cx,SH+2.35f,cz),V3(cx+.035f,SH+4.f,cz+.014f),.088f,.024f,3,111);
+    for(int i=0;i<17;i++){
+        float a=(i+.45f*hashf(i,5,4))*TAU/17;
+        V3 side(std::sin(a),0,std::cos(a));
+        stream(V3(cx,SH+1.46f,cz)+side*1.86f,
+               V3(cx,top-.12f,cz)+side*(2.03f+.18f*hashf(i,3,8)),
+               .023f+.017f*hashf(i,1,7),.018f,4,13*i);
+    }
     emitters.push_back({V3(cx, SH + 2.35f, cz), V3(0, 1, 0), EM_FOUNTAIN, 240.f});
     emitters.push_back({V3(cx, SH + 1.5f, cz), V3(0, 1, 0), EM_POOLSPLASH, 90.f});
     world.addGap("FOUNTAIN GAP", 1000, cx, cz, 0, rIn * 0.8f, rIn * 0.8f, top + 0.3f);
