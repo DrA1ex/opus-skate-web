@@ -776,9 +776,11 @@ void main(){
   float sideBounce = (1.0 - abs(n.y)) * 0.06;
 
   // Shadows still affect bounce lighting, but keep enough indirect light to preserve detail.
-  float indirectVis = mix(0.74, 1.0, sh);
-  vec3 indirect = hemi * (0.58 + sideBounce) * ao * indirectVis;
-  vec3 col = base * (indirect + uSunCol * diff * sh * 1.02);
+  // Authored swatches are display colors: apply irradiance in approximate
+  // linear light, not directly to sRGB bytes. Open shade still sees the sky.
+  float indirectVis = mix(0.86, 1.0, sh);
+  vec3 indirect = hemi * (0.75 + sideBounce) * ao * indirectVis;
+  vec3 col = base * sqrt(max(indirect + uSunCol * diff * sh, vec3(0.0)));
 
   vec3 H = normalize(uSunDir + V);
   float noH = max(dot(n, H), 0.0);
@@ -845,8 +847,8 @@ void main(){
   if(d.y > 0.0){                                     // drifting clouds
     vec2 uv = d.xz / (d.y + 0.08) * 1.6 + vec2(uTime*0.012, uTime*0.004);
     float cl = smoothstep(0.5, 0.85, fbm(uv*0.8) + 0.15*fbm(uv*3.0));
-    vec3 cc = mix(vec3(1.0,0.93,0.85), uSunCol, 0.3) * (0.85 + 0.15*d.y);
-    c = mix(c, cc, cl * smoothstep(0.0, 0.25, d.y) * 0.7);
+    vec3 cc = mix(vec3(0.78,0.83,0.90), vec3(1.0,0.97,0.92), cl);
+    c = mix(c, cc, cl * smoothstep(0.0, 0.16, d.y) * 0.86);
   }
   fragColor = vec4(grade(c), 1.0);
 }
@@ -4767,10 +4769,10 @@ static void drawResults(long long score, long long best, bool newBest, float tim
 // ----------------------------------------------------------------------------
 struct Lighting {
     V3 sunDir = norm(V3(-0.62f, 0.5f, 0.6f));
-    V3 sunCol = V3(1.44f, 1.18f, 0.90f);
-    V3 skyTop = V3(0.30f, 0.48f, 0.76f), skyHorizon = V3(0.86f, 0.79f, 0.70f);
-    V3 groundCol = V3(0.31f, 0.29f, 0.27f), fogCol = V3(0.78f, 0.74f, 0.68f);
-    float fogDensity = 0.0041f;
+    V3 sunCol = V3(1.34f, 1.18f, 1.01f);
+    V3 skyTop = V3(0.26f, 0.49f, 0.79f), skyHorizon = V3(0.74f, 0.83f, 0.91f);
+    V3 groundCol = V3(0.40f, 0.37f, 0.34f), fogCol = V3(0.69f, 0.74f, 0.79f);
+    float fogDensity = 0.0026f;
 };
 static Lighting LIGHT;
 
@@ -5436,7 +5438,7 @@ int main(int argc, char** argv) {
         glDisable(GL_DEPTH_TEST);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         hud.begin((float)W, (float)H);
-        hud.vignette(0.55f);
+        hud.vignette(0.13f);
         if (!hideHud) {
             if (mode == GM_TITLE) drawTitle(time);
             else {
