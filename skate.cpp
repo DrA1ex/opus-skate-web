@@ -1902,6 +1902,41 @@ static void building(float x0, float z0, float x1, float z1, float h, int style,
     } else {
         SM.boxAA(V3(x0 + 1, h, z0 + 1), V3(x1 - 1, h + 3, z1 - 1), hexc(0x5b6066), MAT_CONCRETE);
     }
+    // Profile the masonry bays along the playable streets. Distant skyline
+    // shells retain the material-only treatment. Match the openings in windowMask.
+    if(style!=2 && x0<70 && x1>-70 && z0<100 && z1>-70){
+        const float spacing=style==1?3.f:2.7f, floorH=style==1?3.6f:3.3f;
+        const float halfW=style==1?.7f:.625f, winH=style==1?2.3f:1.85f;
+        auto trimFace=[&](int bit,float wall,float lo,float hi,bool xFace,float sign){
+            if(!(wallFaces&bit) || std::abs(wall)>100) return;
+            lo=std::max(lo,-75.f); hi=std::min(hi,105.f);
+            V3 out=xFace?V3(sign,0,0):V3(0,0,sign);
+            V3 u=xFace?V3(0,0,1):V3(1,0,0), up(0,1,0);
+            for(float center=(std::floor(lo/spacing)+.5f)*spacing;
+                center+halfW+.20f<hi;center+=spacing){
+                if(center-halfW-.20f<lo) continue;
+                V3 c=xFace?V3(wall,0,center):V3(center,0,wall);
+                for(float y=4.8f+(style==1?.70f:.75f);y+winH+.24f<h && y<23;y+=floorH){
+                    // Bevelled drip sill with a visible underside, not a thick
+                    // rectangular window sticker. Volumes sit outside the wall.
+                    auto sill=[&](float level,float width,float depth,Col stone){
+                        V3 l=c-u*width+up*level, r=c+u*width+up*level;
+                        V3 foot=out*(depth*.60f)-up*.105f, lip=out*depth-up*.043f, top=out*(depth-.015f);
+                        SM.quadOut(l,r,r+top,l+top,up,stone,MAT_GRANITE);
+                        SM.quadOut(l+top,r+top,r+lip,l+lip,out,stone,MAT_GRANITE);
+                        SM.quadOut(l+lip,r+lip,r+foot,l+foot,out,shade(stone,.83f),MAT_GRANITE);
+                        SM.quadOut(l,l+top,l+lip,l+foot,u*-1.f,stone,MAT_GRANITE);
+                        SM.quadOut(r,r+top,r+lip,r+foot,u,stone,MAT_GRANITE);
+                    };
+                    Col accent=style==1?shade(col,.94f):mixc(col,hexc(0xb9aa97),.69f);
+                    sill(y,halfW+.14f,.22f,accent);
+                    if(style==1) sill(y+winH+.19f,halfW+.21f,.17f,accent);
+                }
+            }
+        };
+        trimFace(1,x1,z0,z1,true,1); trimFace(2,x0,z0,z1,true,-1);
+        trimFace(16,z1,x0,x1,false,1); trimFace(32,z0,x0,x1,false,-1);
+    }
     if (roofStuff && style != 2) {
         float w = x1 - x0, d = z1 - z0;
         if (r.chance(0.6f) && w > 5 && d > 5) waterTower(x0 + w * r.range(0.3f, 0.7f), h + 0.45f, z0 + d * r.range(0.3f, 0.7f), r.range(0.8f, 1.1f));
