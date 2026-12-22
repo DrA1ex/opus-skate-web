@@ -603,6 +603,15 @@ float bayer4(vec2 p){
   );
   return (m[i] + 0.5) / 16.0;
 }
+// Cheap street-level reflection: the same directional sky drives all panes;
+ // opposite blocks occlude the low horizon instead of mirroring bright sky down to the sill.
+vec3 facadePane(vec3 r, float height, float tint){
+  float az = atan(r.z, r.x);
+  float skyline = 0.12 + 0.19*vnoise(vec2(az*7.0+1.6,4.0)) - min(height*0.0045,0.22);
+  float above = smoothstep(skyline-0.022,skyline+0.022,r.y);
+  vec3 block = mix(vec3(0.13,0.15,0.16),vec3(0.28,0.29,0.28),tint);
+  return mix(block,skyColor(r)*vec3(0.68,0.76,0.81),above);
+}
 // returns window mask (0 wall, 1 glass, 2 frame); id = unique window id
 float windowMask(vec2 uv, float cellW, float floorH, float y0, float winW, float winH, float sill, out vec2 id, out vec2 local){
   vec2 q = vec2(uv.x / cellW, (uv.y - y0) / floorH);
@@ -657,13 +666,14 @@ void main(){
     base *= 0.94 + 0.10*facadeNoise;
     if(m == 2){
       vec2 id, lc; float w = windowMask(fuv, 2.7, 3.3, 4.8, 1.25, 1.85, 0.75, id, lc);
-      if(w > 1.5){ base = mix(vec3(0.85,0.83,0.78), vec3(0.18,0.2,0.22), step(0.5, hash12(id*3.1+7.0))); spec = 0.1; }
+      if(w > 1.5){ base = mix(vec3(0.30,0.29,0.26),vec3(0.54,0.50,0.44),hash12(id+8.0)); spec = 0.12; }
       else if(w > 0.5){
         float r = hash12(id + floor(vPos.x*0.01)*13.0 + floor(vPos.z*0.01)*7.0);
-        vec3 glass = vec3(0.10,0.13,0.17) + vec3(0.05)*step(0.6,lc.y);
-        if(r < 0.22) { base = vec3(1.0,0.78,0.45) * (0.55 + 0.4*hash12(id+3.0)); emit = 0.75; }
-        else if(r < 0.35) { base = mix(vec3(0.75,0.72,0.62), glass, step(0.35, lc.x) * step(lc.x, 0.65)); }  // curtains
-        else { base = glass; refl = 0.55; spec = 0.9; shin = 90.0; }
+        float shade = step(0.72,r)*smoothstep(0.36+0.40*hash12(id+3.0),0.83,lc.y);
+        vec3 pane = facadePane(reflect(-V,n),vPos.y,r);
+        base = mix(pane,vec3(0.53,0.48,0.39),shade*0.78);
+        base *= 0.73+0.27*smoothstep(0.02,0.18,min(lc.x,lc.y)); // shadow of the reveal
+        emit=0.57; spec=0.62; shin=95.0;
       }
     }
   } else if(m == 3){                                        // limestone with windows
@@ -673,16 +683,21 @@ void main(){
     vec2 id, lc; float w = windowMask(fuv, 3.0, 3.6, 4.8, 1.4, 2.3, 0.7, id, lc);
     if(w > 1.5){ base = vec3(0.25,0.24,0.22); }
     else if(w > 0.5){
-      float r = hash12(id + 17.0);
-      if(r < 0.18){ base = vec3(1.0,0.85,0.55)*0.8; emit = 0.7; }
-      else { base = vec3(0.1,0.12,0.15); refl = 0.6; spec = 0.9; shin = 90.0; }
+      float r=hash12(id+17.0);
+      base=facadePane(reflect(-V,n),vPos.y,r);
+      base=mix(base,vec3(0.62,0.57,0.49),step(0.82,r)*smoothstep(0.34,0.42,lc.y)*0.75);
+      emit=0.56; spec=0.65; shin=100.0;
     }
-  } else if(m == 4){                                        // glass curtain wall
-    vec2 q = vec2(fuv.x / 1.6, fuv.y / 3.4);
-    vec2 f = fract(q), id = floor(q);
-    float mull = (f.x < 0.04 || f.y < 0.03) ? 1.0 : 0.0;
-    base = mix(vec3(0.16,0.23,0.30) * (0.85 + 0.3*hash12(id)), vec3(0.55,0.57,0.6), mull);
-    if(mull < 0.5){ refl = 0.75; spec = 1.2; shin = 140.0; if(hash12(id*1.7) < 0.05){ base = vec3(0.8,0.78,0.66); emit = 0.35; refl=0.3; } }
+  } else if(m == 4){                                        // curtain wall: reflected block, spandrel, mullion
+    vec2 q=vec2(fuv.x/1.6,fuv.y/3.4), f=fract(q), id=floor(q);
+    vec2 e=min(f,1.0-f), fw=max(fwidth(q),vec2(0.0001));
+    float bars=1.0-min(smoothstep(0.010-fw.x,0.018+fw.x,e.x),smoothstep(0.006-fw.y,0.011+fw.y,e.y));
+    float tint=hash12(id);
+    vec3 pane=facadePane(reflect(-V,n),vPos.y,tint);
+    float spandrel=1.0-smoothstep(0.14-fw.y,0.14+fw.y,f.y);
+    pane*=mix(vec3(0.70,0.78,0.84),vec3(1.0),1.0-spandrel);
+    base=mix(pane*(0.94+tint*0.11),vec3(0.27,0.31,0.32),bars);
+    spec=mix(0.95,0.20,bars); shin=125.0; emit=(1.0-bars)*0.72;
   } else if(m == 5){                                        // asphalt
     vec2 p = vPos.xz;
     float coarse = vnoise(p * 0.58);
