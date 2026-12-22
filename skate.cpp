@@ -331,7 +331,7 @@ static inline bool glyphPixel(int ch, int x, int y) {
 enum Mat : uint8_t {
     MAT_PLAIN = 0, MAT_BRICK, MAT_WINDOWS, MAT_STONEWIN, MAT_GLASSWALL, MAT_ASPHALT, MAT_SIDEWALK,
     MAT_EMISSIVE, MAT_WOOD, MAT_METAL, MAT_FOLIAGE, MAT_FENCE, MAT_SHOPGLASS, MAT_PAVERS, MAT_AWNING,
-    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK
+    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD
 };
 
 struct Vtx {
@@ -684,13 +684,17 @@ void main(){
     base = mix(vec3(0.16,0.23,0.30) * (0.85 + 0.3*hash12(id)), vec3(0.55,0.57,0.6), mull);
     if(mull < 0.5){ refl = 0.75; spec = 1.2; shin = 140.0; if(hash12(id*1.7) < 0.05){ base = vec3(0.8,0.78,0.66); emit = 0.35; refl=0.3; } }
   } else if(m == 5){                                        // asphalt
-    float nz = fbm(vPos.xz * 0.9);
-    base *= 0.78 + 0.35*nz;
-    base *= 0.93 + 0.14*vnoise(vPos.xz*9.0);
-    float asphaltPatch = smoothstep(0.62, 0.66, fbm(vPos.xz*0.12 + 4.0));
-    base = mix(base, base*0.72, asphaltPatch);
-    float crack = smoothstep(0.006, 0.0, abs(fbm(vPos.xz*0.5+11.0) - 0.5)) * step(0.62, vnoise(vPos.xz*0.3));
-    base *= 1.0 - crack*0.25;
+    vec2 p = vPos.xz;
+    float coarse = vnoise(p * 0.58);
+    float grain = vnoise(p * 27.0);
+    float nearDetail = 1.0 - smoothstep(0.25, 1.1, max(fwidth(p.x), fwidth(p.y))*27.0);
+    float repave = smoothstep(0.55, 0.62, vnoise(p*0.16 + 4.0));
+    // Fresh bitumen is darker; aggregate and fine tar seams fade into its average at range.
+    float seam = abs(vnoise(p*0.38 + coarse*0.33) - 0.51);
+    float tar = (1.0 - smoothstep(0.005, 0.018 + fwidth(seam), seam)) * smoothstep(0.40, 0.65, coarse);
+    base *= (1.11 + 0.28*(coarse-0.5) - 0.16*repave - 0.35*tar);
+    base += vec3(0.11,0.10,0.09) * (grain-0.42) * nearDetail;
+    spec = 0.06 + tar*0.15; shin = 18.0;
   } else if(m == 6){                                        // sidewalk slabs
     vec2 g = vPos.xz / 1.52;
     vec2 gi = floor(g), gf = fract(g);
@@ -744,20 +748,40 @@ void main(){
     base = mix(inside, skyColor(R)*0.8, fr*0.7);
     emit = 0.55; spec = 1.0; shin = 120.0;
   } else if(m == 13){                                       // brick pavers
-    vec2 b = vPos.xz * vec2(5.0, 10.0);
-    b.x += mod(floor(b.y), 2.0) * 0.5;
-    vec2 bf = fract(b);
-    vec2 fwb = fwidth(b);
-    float aa = 1.0 - smoothstep(0.15, 0.45, max(fwb.x, fwb.y));
-    base *= mix(0.95, 0.8 + 0.3*hash12(floor(b)), aa);
-    if(bf.x < 0.06 || bf.y < 0.1) base = mix(base, vec3(0.45,0.42,0.38), 0.7*aa);
-    base = mix(base, vec3(0.45,0.42,0.38), 0.12*(1.0-aa));
+    vec2 b = vPos.xz / vec2(0.30, 0.15);
+    b.x += mod(floor(b.y), 2.0)*0.5;
+    vec2 bf = fract(b), fw = max(fwidth(b), vec2(0.001));
+    vec2 edge = min(bf,1.0-bf);
+    vec2 inset = smoothstep(vec2(0.014,0.023)-fw*0.5, vec2(0.014,0.023)+fw*0.5, edge);
+    float nearDetail = 1.0-smoothstep(0.35,1.0,max(fw.x,fw.y));
+    float kiln = (hash12(floor(b))-0.5) * nearDetail;
+    base *= vec3(1.05,1.0,0.94) + kiln*vec3(0.31,0.27,0.18);
+    base *= 0.90 + 0.18*vnoise(vPos.xz*0.38);
+    base = mix(base,vec3(0.34,0.30,0.26),(1.0-inset.x*inset.y)*0.78*nearDetail);
+    spec = 0.045; shin = 16.0;
   } else if(m == 14){                                       // striped awning
     float s = step(0.5, fract(fuv.x / 0.45));
     base = mix(base, vec3(0.92,0.9,0.86), s);
     wrap = 0.3;
   } else if(m == 15){ wrap = 0.35; spec = 0.08; }
-  else if(m == 16){ base *= 0.9 + 0.15*fbm(vPos.xz*1.5); }
+  else if(m == 16){                                      // worn acrylic court over asphalt
+    vec2 p = vPos.xz;
+    float scuff = smoothstep(0.43,0.73,vnoise(p*vec2(0.7,1.6)) + 0.28*vnoise(p*0.21)-0.12);
+    float grit = (vnoise(p*19.0)-0.5) * (1.0-smoothstep(0.25,1.0,max(fwidth(p.x),fwidth(p.y))*19.0));
+    base = mix(base*1.14,vec3(0.30,0.30,0.28),scuff*0.32) + grit*0.11;
+    spec = 0.055; shin = 20.0;
+  }
+  else if(m == 24){                                        // exterior-grade plywood ramp skin
+    vec2 p = fuv;
+    float wave = vnoise(p*vec2(0.65,1.8)) * 0.38;
+    float grain = vnoise(vec2(p.x*1.1,p.y*19.0 + wave*5.0));
+    float aa = 1.0-smoothstep(0.14,0.6,fwidth(p.y*19.0));
+    vec2 q = p/vec2(2.44,1.22), e = min(fract(q),1.0-fract(q));
+    vec2 fw=max(fwidth(q),vec2(0.0001));
+    float seam=1.0-min(smoothstep(0.0,0.0018+fw.x,e.x),smoothstep(0.0,0.003+fw.y,e.y));
+    base *= 1.02 + 0.18*(grain-0.5)*aa - 0.22*seam;
+    spec=0.11; shin=32.0;
+  }
   else if(m == 17){ base *= 0.85 + 0.25*fbm(fuv*1.7) ; base *= 0.95 + 0.08*vnoise(fuv*14.0); }
   else if(m == 18){ float gn = vnoise(fuv*14.0 + vPos.y*9.0); base *= 0.9 + 0.14*mix(gn, 0.5, smoothstep(0.1, 0.4, fwidth(fuv.x*14.0))); spec = 0.25; shin = 50.0; }
   else if(m == 19){ base *= 0.9 + 0.12*vnoise(fuv*25.0); wrap = 0.25; }
@@ -1342,7 +1366,7 @@ static void handrail(V3 a, V3 b, bool grind = true, Col col = C_IRON, float post
 }
 
 // Plywood kicker ramp rising towards fwdYaw(rot)
-static void kicker(float cx, float cz, float rot, float hx, float hz, float h, float y0 = 0.15f, Col col = C_PLYWOOD, uint8_t mat = MAT_WOOD, int surf = SURF_WOOD) {
+static void kicker(float cx, float cz, float rot, float hx, float hz, float h, float y0 = 0.15f, Col col = C_PLYWOOD, uint8_t mat = MAT_PLYWOOD, int surf = SURF_WOOD) {
     M4 F = frame(cx, y0, cz, rot);
     V3 p0 = xPoint(F, V3(-hx, 0, -hz)), p1 = xPoint(F, V3(hx, 0, -hz)), p2 = xPoint(F, V3(hx, h, hz)), p3 = xPoint(F, V3(-hx, h, hz));
     V3 b2 = xPoint(F, V3(hx, 0, hz)), b3 = xPoint(F, V3(-hx, 0, hz));
