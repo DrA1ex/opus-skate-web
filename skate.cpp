@@ -923,15 +923,19 @@ void main(){
   float shRaw = ndl > -0.2 ? shadowAt(n) : 0.0;
   float sh = smoothstep(0.12, 0.90, shRaw);
 
-  vec3 hemi = mix(uGroundCol, uSkyTop*0.88 + uSkyHorizon*0.18, n.y*0.5 + 0.5);
+  // Irradiance comes from the entire sky dome, not its darkest blue zenith.
+  // Bright pavement and facing masonry also return warm light to vertical faces.
+  vec3 openSky=mix(uSkyHorizon,uSkyTop,.33);
+  float skyView=.5+.5*n.y;
+  vec3 hemi=mix(uGroundCol*vec3(1.12,1.04,.97),openSky,skyView);
   float ao = horiz ? 1.0 : mix(0.72, 1.0, smoothstep(0.0, 1.45, vPos.y + 0.08));
   float sideBounce = (1.0 - abs(n.y)) * 0.06;
 
   // Shadows still affect bounce lighting, but keep enough indirect light to preserve detail.
   // Authored swatches are display colors: apply irradiance in approximate
   // linear light, not directly to sRGB bytes. Open shade still sees the sky.
-  float indirectVis = mix(0.86, 1.0, sh);
-  vec3 indirect = hemi * (0.75 + sideBounce) * ao * indirectVis;
+  float indirectVis = mix(0.92, 1.0, sh);
+  vec3 indirect = hemi * (0.80 + sideBounce) * ao * indirectVis;
   vec3 col = base * sqrt(max(indirect + uSunCol * diff * sh, vec3(0.0)));
 
   vec3 H = normalize(uSunDir + V);
@@ -998,9 +1002,13 @@ void main(){
   vec3 c = skyColor(d);
   if(d.y > 0.0){                                     // drifting clouds
     vec2 uv = d.xz / (d.y + 0.08) * 1.6 + vec2(uTime*0.012, uTime*0.004);
-    float cl = smoothstep(0.5, 0.85, fbm(uv*0.8) + 0.15*fbm(uv*3.0));
+    // Broken high cloud: longer wind-combed strands with clear sky between,
+    // instead of the dense billowing ceiling.
+    uv=mat2(.92,.39,-.39,.92)*uv;
+    uv*=vec2(.67,1.85);
+    float cl=smoothstep(.55,.83,fbm(uv*.98)+.115*fbm(uv*4.6));
     vec3 cc = mix(vec3(0.78,0.83,0.90), vec3(1.0,0.97,0.92), cl);
-    c = mix(c, cc, cl * smoothstep(0.0, 0.16, d.y) * 0.86);
+    c = mix(c, cc, cl * smoothstep(0.0, 0.16, d.y) * 0.72);
   }
   fragColor = vec4(grade(c), 1.0);
 }
