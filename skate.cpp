@@ -812,12 +812,27 @@ void main(){
 
     spec = 0.45; shin = 36.0;
   } else if(m == 12){                                       // shop window glass
-    vec3 R = reflect(-V, n);
-    float fr = 0.25 + 0.75*pow(1.0 - max(dot(n, V), 0.0), 3.0);
-    vec3 inside = vec3(0.16,0.13,0.1) + vec3(0.5,0.4,0.25)*smoothstep(0.55,0.75,fbm(fuv*vec2(1.5,3.0)));
-    inside += vec3(0.6,0.55,0.4)*smoothstep(3.6, 4.2, vPos.y);
-    base = mix(inside, skyColor(R)*0.8, fr*0.7);
-    emit = 0.55; spec = 1.0; shin = 120.0;
+    vec3 R = reflect(-V,n);
+    // View through the glass at a separate, recessed display plane. Vertical
+    // mullions stay on the street plane while shelves move behind them.
+    vec3 behind = vPos - V*min(3.8,1.05/max(.22,abs(dot(V,n))));
+    vec2 g=vec2(abs(n.x)>abs(n.z)?behind.z:behind.x,behind.y);
+    vec2 bay=vec2(g.x/.34,(g.y-.28)/.57);
+    vec2 id=floor(bay), f=fract(bay);
+    float stock=hash12(id+floor(vec2(vPos.x+vPos.z)*.05));
+    vec3 jars=mix(vec3(.32,.23,.17),vec3(.59,.53,.39),stock);
+    jars=mix(jars,vec3(.28,.36,.33),step(.74,stock));
+    float item=step(.16,stock)*smoothstep(.035,.10,f.x)*(1.0-smoothstep(.82,.94,f.x))*
+               (1.0-smoothstep(.44+.42*stock,.53+.42*stock,f.y));
+    float shelf=1.0-smoothstep(.02,.08,f.y);
+    float stacked=smoothstep(.12,.45,g.y)*(1.0-smoothstep(2.40,2.77,g.y));
+    vec3 inside=mix(vec3(.16,.145,.12),jars,stacked*item*.83);
+    inside=mix(inside,vec3(.42,.34,.23),stacked*shelf);
+    float ceiling=1.0-smoothstep(.018,.070,abs(g.y-3.10));
+    inside+=vec3(.31,.26,.17)*ceiling;
+    float fr=.13+.63*pow(1.0-max(dot(n,V),0.0),3.0);
+    base=mix(inside,facadePane(R,vPos.y,.5),fr);
+    emit=.62; spec=.65; shin=95.0;
   } else if(m == 13){                                       // brick pavers
     vec2 b = vPos.xz / vec2(0.30, 0.15);
     b.x += mod(floor(b.y), 2.0)*0.5;
@@ -832,7 +847,8 @@ void main(){
     spec = 0.045; shin = 16.0;
   } else if(m == 14){                                       // striped awning
     float s = step(0.5, fract(fuv.x / 0.45));
-    base = mix(base, vec3(0.92,0.9,0.86), s);
+    base = mix(base, vec3(.79,.76,.66),s*.80);
+    base *= .93+.07*cos(fuv.x*13.96) - .08*vnoise(fuv*2.4);
     wrap = 0.3;
   } else if(m == 15){ wrap = 0.35; spec = 0.08; }
   else if(m == 16){                                      // worn acrylic court over asphalt
@@ -1677,6 +1693,23 @@ static void storefront(V3 o, V3 r, V3 n, float w, const std::string& name, Col s
     V3 d0 = o + r * doorX + n * 0.05f;
     M4 D = mBasis(r, up, n, d0 + r * (doorW * 0.5f) + up * 1.2f);
     SM.box(D, V3(doorW * 0.5f, 1.2f, 0.03f), hexc(0x2c2a28), MAT_PAINTED);
+    // Glazed door and thin metal framing: a solid painted slab used to
+    // conceal most of the storefront, including the entrance itself.
+    V3 doorGl=d0+r*.10f+up*.48f+n*.04f;
+    SM.quadN(doorGl,doorGl+r*(doorW-.2f),doorGl+r*(doorW-.2f)+up*1.72f,
+             doorGl+up*1.72f,n,hexc(0xd0cdc4),MAT_SHOPGLASS);
+    M4 pull=mBasis(r,up,n,d0+r*(doorW-.17f)+up*1.03f+n*.095f);
+    SM.box(pull,V3(.025f,.155f,.03f),hexc(0xa6a29a),MAT_METAL);
+    int panes=std::max(2,(int)std::round((w-1.0f)/1.65f));
+    Col bronze=hexc(0x514b40);
+    for(int k=1;k<panes;k++){
+        float x=.5f+(w-1.0f)*k/panes;
+        if(x>doorX-.04f && x<doorX+doorW+.04f) continue;
+        SM.box(mBasis(r,up,n,o+r*x+up*2.05f+n*.065f),
+               V3(.027f,1.45f,.037f),bronze,MAT_METAL);
+    }
+    SM.box(mBasis(r,up,n,o+r*(w*.5f)+up*2.64f+n*.061f),
+           V3((w-1.f)*.5f,.033f,.027f),bronze,MAT_METAL);
     // transom band + sign
     M4 T = mBasis(r, up, n, o + r * (w * 0.5f) + up * 3.75f + n * 0.1f);
     SM.box(T, V3(w * 0.5f - 0.5f, 0.25f, 0.1f), hexc(0x3d3935), MAT_PAINTED);
