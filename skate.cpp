@@ -732,11 +732,35 @@ void main(){
     vec2 e=min(f,1.0-f), fw=max(fwidth(q),vec2(0.0001));
     float bars=1.0-min(smoothstep(0.010-fw.x,0.018+fw.x,e.x),smoothstep(0.006-fw.y,0.011+fw.y,e.y));
     float tint=hash12(id);
-    vec3 pane=facadePane(reflect(-V,n),vPos.y,tint);
-    float spandrel=1.0-smoothstep(0.14-fw.y,0.14+fw.y,f.y);
-    pane*=mix(vec3(0.70,0.78,0.84),vec3(1.0),1.0-spandrel);
-    base=mix(pane*(0.94+tint*0.11),vec3(0.27,0.31,0.32),bars);
-    spec=mix(0.95,0.20,bars); shin=125.0; emit=(1.0-bars)*0.72;
+    // Approximate the opposite block at finite depth, not a featureless
+    // horizon gradient. As the viewer passes, neighbouring panes agree
+    // about the same facade; individual sheets introduce only slight waviness.
+    vec3 ray=reflect(-V,n);
+    float travel=48.0/max(.32,abs(dot(ray,n)));
+    vec3 hit=vPos+ray*travel;
+    vec2 backdrop=vec2(abs(n.x)>abs(n.z)?hit.z:hit.x,hit.y);
+    backdrop.x+=(tint-.5)*.24;
+    float blockID=floor(backdrop.x/11.0);
+    float roof=9.0+12.0*hash12(vec2(blockID,4.0));
+    vec2 opposite=backdrop/vec2(2.8,3.3), of=fract(opposite);
+    vec2 ow=fwidth(opposite);
+    vec2 glazing=smoothstep(vec2(.20,.24)-ow,vec2(.24,.28)+ow,of)*
+                 (1.0-smoothstep(vec2(.71,.81)-ow,vec2(.76,.85)+ow,of));
+    vec3 block=mix(vec3(.24,.235,.22),vec3(.39,.34,.29),hash12(vec2(blockID,9.0)));
+    block=mix(block,vec3(.14,.20,.23),glazing.x*glazing.y*.84);
+    vec3 sky=skyColor(ray)*vec3(.43,.50,.55);
+    vec3 reflected=mix(block,sky,smoothstep(roof-.24,roof+.24,hit.y));
+    // Office partitions and ceiling slots seen faintly through the glazing.
+    float sight=clamp(dot(V,n),0.,1.);
+    float slat=1.0-smoothstep(.018,.056+fw.y,abs(f.y-.79));
+    float interior=.18+.10*hash12(id+4.)+.18*slat;
+    vec3 pane=mix(reflected,vec3(interior*.85,interior*.94,interior),sight*.32);
+    float spandrel=1.0-smoothstep(.12-fw.y,.13+fw.y,f.y);
+    pane*=1.0-.17*spandrel;
+    float opaque=1.0-step(.05,hash12(id*1.7)); // original non-glazed infill
+    pane=mix(pane,vec3(.69,.65,.56)*(.95+.06*tint),opaque);
+    base=mix(pane*(.96+tint*.07),vec3(.53,.53,.49),bars*.90);
+    spec=mix(.78,.15,max(bars,opaque)); shin=105.; emit=(1.-bars*.75)*(.68-.35*opaque);
   } else if(m == 5){                                        // asphalt
     vec2 p = vPos.xz;
     // Ageing binder, oxidised shoulders, compacted wheel paths, and tar-filled cracks.
