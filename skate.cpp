@@ -735,8 +735,12 @@ void main(){
     spec = 0.05; shin = 28.0;
   } else if(m == 9){ spec = 0.8; shin = 60.0; base *= 0.9 + 0.1*vnoise(fuv*20.0); }
   else if(m == 10){                                         // foliage
-    float nz = fbm(vPos.xz*3.0 + vPos.y*2.0);
-    base *= 0.6 + 0.8*nz; wrap = 0.5;
+    vec2 p = vPos.xz*vec2(4.5,5.6) + vPos.y*vec2(2.2,-2.8);
+    float clump=vnoise(p*.71), leaf=vnoise(p*2.85);
+    float fine=1.0-smoothstep(0.20,0.70,max(fwidth(p.x),fwidth(p.y))*2.85);
+    base *= 0.68 + 0.60*clump + 0.38*(leaf-0.5)*fine;
+    base += vec3(0.055,0.048,0.005)*max(n.y,0.0)*clump;
+    wrap=0.36; spec=0.045; shin=24.0;
   } else if(m == 11){                                       // chain-link fence (cutout)
     vec2 q = fuv * 14.0;
     vec2 r = vec2(q.x + q.y, q.x - q.y);
@@ -1473,11 +1477,30 @@ static void tree(float x, float z, float y0, float scale = 1.f) {
     float th = 2.6f * scale;
     SM.cylinder(frame(x, y0, z, 0), 0.12f * scale, th, 7, hexc(0x4d3d30), MAT_PLAIN, false, 0.08f * scale);
     world.addBox(x, z, 0, 0.14f, 0.14f, y0, y0 + th + 2.f, SURF_WOOD, false);
-    for (int k = 0; k < 4; k++) {
-        V3 c(x + r.range(-0.8f, 0.8f) * scale, y0 + th + r.range(0.3f, 1.6f) * scale, z + r.range(-0.8f, 0.8f) * scale);
-        float rad = r.range(1.0f, 1.5f) * scale;
-        Col g = mixc(hexc(0x3f6b2a), hexc(0x6f8f35), r.f());
-        SM.sphere(mTranslate(c), V3(rad, rad * 0.8f, rad), 8, 5, g, MAT_FOLIAGE);
+    // Each crown sits on a visible limb. Smaller outboard sprays break the
+    // old four-ball silhouette; shadows follow the real mesh without alpha blending.
+    float turn=r.range(0,TAU);
+    V3 trunk(x,y0+th,z);
+    for(int k=0;k<6;k++){
+        float a=turn+k*2.39996f, span=(k==5?.32f:r.range(.68f,1.05f))*scale;
+        V3 outward(std::cos(a),0,std::sin(a));
+        V3 tip=trunk+outward*span+V3(0,(k==5?1.67f:r.range(.54f,1.20f))*scale,0);
+        SM.limb(trunk+V3(0,-.52f*scale,0),tip,.086f*scale,.086f*scale,V3(-outward.z,0,outward.x),hexc(0x5b5141),MAT_PLAIN);
+        float rad=r.range(.72f,1.04f)*scale;
+        Col leaves=mixc(hexc(0x435936),hexc(0x7d8642),r.f());
+        SM.sphere(mTranslate(tip),V3(rad,rad*.81f,rad*.92f),7,4,leaves,MAT_FOLIAGE);
+        // Irregular twig-level groups, modeled as a few overlapping leaf fans.
+        for(int i=0;i<16;i++){
+            float v=r.range(-.56f,.92f),phi=r.range(0,TAU),h=std::sqrt(1.f-v*v);
+            V3 dir(h*std::cos(phi),v,h*std::sin(phi)),tan(-std::sin(phi),0,std::cos(phi));
+            V3 root=tip+V3(dir.x,dir.y*.81f,dir.z*.92f)*(rad*.86f);
+            V3 end=root+dir*r.range(.22f,.44f)*scale;
+            V3 mid=(root+end)*.5f+V3(0,.04f*scale,0),side=tan*r.range(.09f,.18f)*scale;
+            Col spray=shade(leaves,r.range(.88f,1.17f));
+            SM.quadOut(root,mid-side,end,mid+side,dir+V3(0,1,0),spray,MAT_FOLIAGE);
+            V3 extra=end+tan*.10f*scale;
+            SM.tri(mid,end+V3(0,.10f*scale,0),extra,spray,MAT_FOLIAGE);
+        }
     }
     // low iron tree-pit guard (grindable, NYC classic)
     float g = 0.8f, gy = y0 + 0.42f;
