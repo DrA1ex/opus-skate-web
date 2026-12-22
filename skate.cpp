@@ -612,6 +612,39 @@ vec3 facadePane(vec3 r, float height, float tint){
   vec3 block = mix(vec3(0.13,0.15,0.16),vec3(0.28,0.29,0.28),tint);
   return mix(block,skyColor(r)*vec3(0.68,0.76,0.81),above);
 }
+// Flat facade quads describe real recessed bays in their own wall coordinates.
+// The recess and its lintel have different light exposure; do not emboss a
+// screen-space grid (it shimmers in motion and cannot register to the sash).
+vec3 masonryBay(vec3 c, vec2 uv, vec2 cell, vec2 size, float sill, float course){
+  vec2 q=vec2(uv.x,uv.y-4.8);
+  vec2 p=mod(q,cell)-vec2(cell.x*.5,sill);
+  vec2 aa=max(fwidth(uv),vec2(.002));
+  float span=1.0-smoothstep(size.x*.5+.11-aa.x,size.x*.5+.14+aa.x,abs(p.x));
+  float lintel=span*(1.0-smoothstep(.08-aa.y,.09+aa.y,abs(p.y-size.y-.11)));
+  float ledge=span*(1.0-smoothstep(.057-aa.y,.069+aa.y,abs(p.y+.06)));
+  float lipShade=span*(1.0-smoothstep(.07,.18+aa.y,abs(p.y+.17)));
+  c=mix(c,c*.72+vec3(.105,.092,.073),lintel);
+  c=mix(c,c*.7+vec3(.21,.19,.16),ledge);
+  c*=1.0-.17*lipShade;
+  // Water tracks below sills. Keep these metre-scale marks after the
+  // individual brick courses have faded into the distance.
+  float drip=span*smoothstep(.42,.82,vnoise(vec2(uv.x*4.8,course*1.6)));
+  return c*(1.0-.16*drip*smoothstep(1.7,2.7,p.y));
+}
+vec3 blockBase(vec3 c,vec2 uv){
+  // Scored rusticated basement course and inset bays on non-shop ground floors.
+  vec2 uvb=vec2(uv.x/1.26,uv.y/.54);
+  uvb.x+=.5*mod(floor(uvb.y),2.0);
+  vec2 e=min(fract(uvb),1.0-fract(uvb));
+  vec2 aa=max(fwidth(uv)/vec2(1.26,.54),vec2(.001));
+  vec2 joint=smoothstep(vec2(.012,.024)-aa,vec2(.012,.024)+aa,e);
+  float bay=1.0-smoothstep(.58,.68,abs(mod(uv.x,3.55)-1.775));
+  float head=1.0-smoothstep(.012,.06+fwidth(uv.y),max(.70-uv.y,uv.y-2.85));
+  float bars=smoothstep(.025,.075+aa.x,abs(mod(uv.x,3.55)-1.775));
+  vec3 wall=mix(c,vec3(.49,.43,.36),.36)*(.75+.25*joint.x*joint.y);
+  vec3 pane=mix(vec3(.20,.20,.18),vec3(.12,.16,.17),bars);
+  return mix(wall,pane,bay*head);
+}
 // returns window mask (0 wall, 1 glass, 2 frame); id = unique window id
 float windowMask(vec2 uv, float cellW, float floorH, float y0, float winW, float winH, float sill, out vec2 id, out vec2 local){
   vec2 q = vec2(uv.x / cellW, (uv.y - y0) / floorH);
@@ -641,7 +674,7 @@ void main(){
     float row = floor(b.y);
     b.x += mod(row, 2.0) * 0.5;
     vec2 bi = floor(b), bf = fract(b);
-    vec2 fwb = max(fwidth(b), vec2(1e-4));
+    vec2 fwb = max(fwidth(m == 23 ? vPos.xz * vec2(4.4,8.) : fuv * vec2(4.4,13.)),vec2(1e-4));
     float pixelFootprint = max(fwb.x, fwb.y);
 
     // Fade brick-scale variation before it reaches the pixel-frequency range.
@@ -649,7 +682,7 @@ void main(){
     // to crawl even though the mortar edge itself was anti-aliased.
     // Fade brick-level detail well before individual courses approach pixel size.
     // The staggered rows otherwise collapse into diagonal moire on mid-distance facades.
-    float detail = 1.0 - smoothstep(0.025, 0.08, pixelFootprint);
+    float detail = 1.0 - smoothstep(0.16, 0.67, pixelFootprint);
 
     float mortarX = 1.0 - smoothstep(0.05 - fwb.x, 0.05 + fwb.x, bf.x);
     float mortarY = 1.0 - smoothstep(0.14 - fwb.y, 0.14 + fwb.y, bf.y);
@@ -663,7 +696,11 @@ void main(){
     // Broad facade variation only; unlike per-brick noise this remains stable
     // when the building occupies relatively few pixels.
     float facadeNoise = fbm(fuv*0.18);
-    base *= 0.94 + 0.10*facadeNoise;
+    base *= .84+.24*facadeNoise;
+    if(m==2) {
+      if(fuv.y<4.8) base=blockBase(base,fuv);
+      else base=masonryBay(base,fuv,vec2(2.7,3.3),vec2(1.25,1.85),.75,floor((fuv.y-4.8)/3.3));
+    }
     if(m == 2){
       vec2 id, lc; float w = windowMask(fuv, 2.7, 3.3, 4.8, 1.25, 1.85, 0.75, id, lc);
       if(w > 1.5){ base = mix(vec3(0.30,0.29,0.26),vec3(0.54,0.50,0.44),hash12(id+8.0)); spec = 0.12; }
@@ -672,7 +709,7 @@ void main(){
         float shade = step(0.72,r)*smoothstep(0.36+0.40*hash12(id+3.0),0.83,lc.y);
         vec3 pane = facadePane(reflect(-V,n),vPos.y,r);
         base = mix(pane,vec3(0.53,0.48,0.39),shade*0.78);
-        base *= 0.73+0.27*smoothstep(0.02,0.18,min(lc.x,lc.y)); // shadow of the reveal
+        base *= .46+.54*smoothstep(.025,.16,min(min(lc.x,1.-lc.x),1.-lc.y)); // deep reveal beneath lintel
         emit=0.57; spec=0.62; shin=95.0;
       }
     }
@@ -680,6 +717,8 @@ void main(){
     float cy = fuv.y / 0.62;
     float course = step(0.94, fract(cy)) * (1.0 - smoothstep(0.15, 0.4, fwidth(cy)));
     base *= (0.9 + 0.12*fbm(fuv*1.3)) * (1.0 - course*0.18);
+    if(fuv.y<4.8) base=blockBase(base,fuv);
+    else base=masonryBay(base,fuv,vec2(3.0,3.6),vec2(1.4,2.3),.7,floor((fuv.y-4.8)/3.6));
     vec2 id, lc; float w = windowMask(fuv, 3.0, 3.6, 4.8, 1.4, 2.3, 0.7, id, lc);
     if(w > 1.5){ base = vec3(0.25,0.24,0.22); }
     else if(w > 0.5){
