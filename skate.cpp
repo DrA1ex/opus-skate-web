@@ -331,7 +331,7 @@ static inline bool glyphPixel(int ch, int x, int y) {
 enum Mat : uint8_t {
     MAT_PLAIN = 0, MAT_BRICK, MAT_WINDOWS, MAT_STONEWIN, MAT_GLASSWALL, MAT_ASPHALT, MAT_SIDEWALK,
     MAT_EMISSIVE, MAT_WOOD, MAT_METAL, MAT_FOLIAGE, MAT_FENCE, MAT_SHOPGLASS, MAT_PAVERS, MAT_AWNING,
-    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT, MAT_COURTLINE
+    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT, MAT_COURTLINE, MAT_GRIP
 };
 
 struct Vtx {
@@ -947,6 +947,15 @@ void main(){
   else if(m == 18){ float gn = vnoise(fuv*14.0 + vPos.y*9.0); base *= 0.9 + 0.14*mix(gn, 0.5, smoothstep(0.1, 0.4, fwidth(fuv.x*14.0))); spec = 0.25; shin = 50.0; }
   else if(m == 19){ base *= 0.9 + 0.12*vnoise(fuv*25.0); wrap = 0.25; }
   else if(m == 20){ spec = 0.7; shin = 80.0; refl = 0.25; }
+  else if(m == 27){
+    // Board-space UV in the color bytes keeps grip grain attached in flips.
+    vec2 p=vCol.rg*vec2(.21,.90);
+    float gr=vnoise(p*350.), pixel=max(fwidth(p.x),fwidth(p.y));
+    float speck=(gr-.50)*(1.-smoothstep(.0012,.004,pixel));
+    float footWear=.5+.5*cos((p.y-.21)*14.);
+    base=vec3(.170,.168,.156)+vec3(.035)*footWear+vec3(speck*.18);
+    spec=.055;shin=20.;
+  }
   else if(m == 22){ base *= 0.75 + 0.35*fbm(vPos.xz*0.8); }
 
   if(bumpAmt > 0.0) n = detailNormal(n, bump, bumpAmt);
@@ -3848,13 +3857,42 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
         V3 fc = end + V3(0, -0.04f * s, 0) + fdir * (0.07f * s);
         M4 F=mBasis(WD(fside),WD(V3(0,1,0)),WD(fdir),W(fc));
         if(close){
-            garment(mb,F*mScale(V3(s,s,s)),{{-.048f,.057f,.142f,.003f},{-.026f,.066f,.153f,0}},shade(o.shoes,.73f),MAT_CLOTH);
-            M4 upper=F*mScale(V3(s,s,s));
-            garment(mb,upper,{{-.027f,.065f,.148f,0},{.010f,.063f,.14f,0},{.053f,.046f,.075f,-.044f}},o.shoes,MAT_CLOTH);
-            garment(mb,upper,{{.014f,.049f,.057f,-.065f},{.068f,.047f,.052f,-.066f}},
-                    shade(o.shoes,.73f),MAT_CLOTH);
-            for(int j=0;j<3;++j)mb.box(upper*mTranslate(V3(0,.039f-j*.005f,-.009f+j*.018f)),
-                V3(.038f,.003f,.003f),shade(o.shoes,.83f),MAT_CLOTH);
+            M4 U=F*mScale(V3(s,s,s));
+            Col rubber=shade(o.shoes,.73f), canvas=shade(o.shoes,.79f), toe=shade(o.shoes,.88f);
+            // Transverse profiles give the skate shoe a domed toe, low rubber
+            // foxing and a taller heel. All panels and laces ride the foot bone.
+            struct ShoeSection {float z,w,top;};
+            const ShoeSection sections[]={{-.142f,.030f,.033f},{-.125f,.052f,.052f},{-.085f,.059f,.060f},
+                {-.035f,.062f,.061f},{.025f,.066f,.047f},{.064f,.067f,.037f},
+                {.095f,.061f,.029f},{.126f,.050f,.018f},{.144f,.025f,.008f},{.146f,.004f,.003f}};
+            const float xs[]={-1.f,-1.f,-.87f,-.5f,0,.5f,.87f,1.f,1.f};
+            const float hs[]={0,.25f,.53f,.88f,1.f,.88f,.53f,.25f,0};
+            auto at=[&](int i,int j){auto k=sections[i];return xPoint(U,V3(xs[j]*k.w,-.046f+(k.top+.046f)*hs[j],k.z));};
+            uint32_t firstShoe=(uint32_t)mb.v.size();
+            for(int i=0;i<10;i++)for(int j=0;j<9;j++){
+                V3 dz=at(std::min(i+1,9),j)-at(std::max(i-1,0),j);
+                V3 dx=at(i,std::min(j+1,8))-at(i,std::max(j-1,0));
+                V3 n=norm(cross(dz,dx));
+                Col c=(j==0||j==8)?rubber:(i<2?shade(canvas,.82f):(i>=5?toe:canvas));
+                mb.vert(at(i,j),n,c,MAT_CLOTH);
+                if(i&&j){uint32_t ix=firstShoe+i*9+j;mb.idx.insert(mb.idx.end(),{ix-10,ix-1,ix,ix-10,ix,ix-9});}
+            }
+            for(int i:{0,9})for(int j=0;j<4;j++)
+                mb.quadOut(at(i,j),at(i,8-j),at(i,7-j),at(i,j+1),xDir(U,V3(0,0,i?1.f:-1.f)),canvas,MAT_CLOTH);
+            auto stripe=[&](V3 a,V3 b,float w,float h,Col c){mb.limb(xPoint(U,a),xPoint(U,b),w*s,h*s,xDir(U,V3(0,1,0)),c,MAT_CLOTH);};
+            // Dark recessed tongue between two facings; each lace crosses its
+            // counterpart and joins the upper rather than floating over the toe.
+            for(int i=0;i<3;i++){
+                float z=-.027f+i*.022f, h=.069f-i*.0046f;
+                for(int sign:{-1,1}){
+                    stripe(V3(sign*.030f,h-.001f,z),V3(-sign*.028f,h-.005f,z+.017f),.0055f,.0045f,shade(o.shoes,1.00f));
+                    stripe(V3(sign*.038f,h-.012f,z-.005f),V3(sign*.036f,h-.016f,z+.016f),.006f,.004f,shade(canvas,.62f));
+                }
+            }
+            for(int sign:{-1,1}){
+                const V3 A(sign*.055f,.005f,-.110f),B(sign*.061f,-.009f,-.046f),C(sign*.064f,.002f,.044f);
+                stripe(A,B,.006f,.003f,shade(canvas,.72f));stripe(B,C,.006f,.003f,shade(canvas,.72f));
+            }
         } else mb.box(F,V3(.065f*s,.05f*s,.155f*s),o.shoes,MAT_CLOTH);
     }
     M4 hips=mBasis(WD(left),WD(V3(0,1,0)),WD(xDir(Rp,V3(-1,0,0))),W(pel));
@@ -3943,7 +3981,7 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
 
 // Skateboard in board space: deck top centre at origin, nose +Z
 static void drawBoard(MeshBuilder& mb, const M4& B) {
-    Col grip=hexc(0x30302d), ply=hexc(0xb28a5c), truck=hexc(0xa6a7a5), wheel=hexc(0xe0cfa8);
+    Col ply=hexc(0xb28a5c), truck=hexc(0xa6a7a5), wheel=hexc(0xe0cfa8);
     // Longitudinal sections roll up at the kicks; the ply edge follows the
     // same contour as the grip surface instead of three intersecting boxes.
     const float z[]={-.45f,-.427f,-.366f,-.284f,0,.284f,.366f,.427f,.45f};
@@ -3952,18 +3990,38 @@ static void drawBoard(MeshBuilder& mb, const M4& B) {
     auto point=[&](int i,int edge,bool top){return xPoint(B,V3(edge*w[i],y[i]+(edge?.005f:0)-(top?0:.014f),z[i]));};
     for(int i=0;i<8;i++){
         for(int edge:{-1,1}){
-            mb.quadOut(point(i,0,true),point(i,edge,true),point(i+1,edge,true),point(i+1,0,true),xDir(B,V3(0,1,0)),grip,MAT_PLAIN);
-            mb.quadOut(point(i,edge,true),point(i,edge,false),point(i+1,edge,false),point(i+1,edge,true),xDir(B,V3(edge,0,0)),ply,MAT_WOOD);
+            auto topVertex=[&](int row,int e){return mb.vert(point(row,e,true),xDir(B,V3(0,1,0)),
+                Col((int)(127.5f+127.5f*e*w[row]/.105f),(int)(255.f*(z[row]+.45f)/.90f),0),MAT_GRIP);};
+            uint32_t v0=topVertex(i,0),v1=topVertex(i,edge),v2=topVertex(i+1,edge),v3=topVertex(i+1,0);
+            if(edge>0)mb.idx.insert(mb.idx.end(),{v0,v2,v1,v0,v3,v2});else mb.idx.insert(mb.idx.end(),{v0,v1,v2,v0,v2,v3});
+            // Two glue lines reveal the pressed veneers around the entire deck.
+            V3 t0=point(i,edge,true),t1=point(i+1,edge,true),d0=point(i,edge,false),d1=point(i+1,edge,false);
+            V3 out=xDir(B,V3(edge,0,0));
+            for(int l=0;l<3;l++){float q=l==0?0.f:(l==1?.38f:.64f),r=l==0?.38f:(l==1?.64f:1.f);
+                mb.quadOut(lerp3(t0,d0,q),lerp3(t0,d0,r),lerp3(t1,d1,r),lerp3(t1,d1,q),out,
+                    l==1?shade(ply,.59f):shade(ply,l==0?1.12f:.91f),MAT_WOOD);}
+
         }
         mb.quadOut(point(i,-1,false),point(i,1,false),point(i+1,1,false),point(i+1,-1,false),xDir(B,V3(0,-1,0)),hexc(0xab4939),MAT_PAINTED);
     }
     for(int end:{0,8})mb.quadOut(point(end,-1,true),point(end,1,true),point(end,1,false),point(end,-1,false),xDir(B,V3(0,0,end?1:-1)),ply,MAT_WOOD);
     for (int sg = -1; sg <= 1; sg += 2) {
         // Trucks and wheels rotate with the board through flips.
-        mb.box(B * mTranslate(V3(0, -0.04f, sg * 0.22f)), V3(0.02f, 0.022f, 0.035f), truck, MAT_METAL);
-        mb.box(B * mTranslate(V3(0, -0.062f, sg * 0.22f)), V3(0.085f, 0.012f, 0.014f), truck, MAT_METAL);
-        for (int sx = -1; sx <= 1; sx += 2)
-            mb.cylinder(B * mTranslate(V3(sx * 0.07f, -0.07f, sg * 0.22f)) * mRotZ(PI / 2), 0.028f, 0.032f, 8, wheel, MAT_PLAIN, true);
+        float cz=sg*.22f;
+        mb.box(B*mTranslate(V3(0,-.021f,cz)),V3(.035f,.006f,.047f),shade(truck,.58f),MAT_METAL);
+        mb.cylinder(B*mTranslate(V3(0,-.059f,cz+.012f*sg))*mRotX(.27f*sg),.022f,.036f,10,hexc(0x916b51),MAT_PLAIN);
+        mb.box(B*mTranslate(V3(0,-.061f,cz)),V3(.072f,.011f,.013f),shade(truck,.76f),MAT_METAL);
+        for(int side:{-1,1}){
+            // Mirrored wheel axis: both outer faces carry a recessed bearing
+            // and axle nut. The earlier tubes were offset to the same side.
+            M4 W=B*mTranslate(V3(.065f*side,-.068f,cz))*mRotZ(-side*PI*.5f);
+            mb.cylinder(W,.023f,.004f,16,shade(wheel,.82f),MAT_PLAIN,true,.028f);
+            mb.cylinder(W*mTranslate(V3(0,.004f,0)),.028f,.024f,16,wheel,MAT_PLAIN,false);
+            mb.cylinder(W*mTranslate(V3(0,.028f,0)),.028f,.004f,16,shade(wheel,.86f),MAT_PLAIN,true,.024f);
+            mb.cylinder(W*mTranslate(V3(0,.032f,0)),.013f,.0015f,12,hexc(0x4e5050),MAT_METAL);
+            mb.cylinder(W*mTranslate(V3(0,.0335f,0)),.0075f,.0025f,6,hexc(0x98938a),MAT_METAL);
+            for(int end:{-1,1})mb.cylinder(B*mTranslate(V3(.023f*side,.0036f,cz+.031f*end)),.0043f,.001f,6,hexc(0x716e67),MAT_METAL);
+        }
     }
     // stripe on the bottom
     mb.box(B * mTranslate(V3(0, -0.0185f, 0)), V3(0.02f, 0.0005f, 0.26f), hexc(0xf0e8d0), MAT_PLAIN, 8);
