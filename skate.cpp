@@ -779,10 +779,23 @@ void main(){
     float crackDist = abs(crackField-.53);
     float tar = (1.0-smoothstep(.004,.012+fwidth(crackField)*.65,crackDist)) *
                 smoothstep(.34,.66,slab);
-    base = mix(vec3(.33,.31,.29),vec3(.48,.46,.43),slab) +
-           vec3((stone-.5)*.084 + grit*.12);
-    base *= (1.0-.12*track)*(1.0-.28*tar);
-    spec = .045+.06*track+.08*tar; shin=22.0;
+    // Utility crews cut local rectangular bays, then resurface them with
+    // younger, darker aggregate. Make their scale independent of the grit.
+    vec2 grid=p/vec2(8.7,13.3), cell=floor(grid), local=fract(grid);
+    float pick=hash12(cell+8.), turn=hash12(cell+23.);
+    vec2 center=vec2(.34+.27*turn,.35+.21*hash12(cell+46.));
+    vec2 extent=vec2(.75+1.5*turn,1.15+1.85*pick);
+    vec2 edge=abs((local-center)*vec2(8.7,13.3))-extent;
+    float boundary=max(edge.x,edge.y)+(stone-.5)*.064;
+    float px=max(max(fwidth(p.x),fwidth(p.y)),.009);
+    float repair=(1.-smoothstep(-px,px,boundary))*step(.62,pick);
+    float seal=(1.-smoothstep(.028,.065+px,abs(boundary)))*step(.62,pick);
+    base=mix(vec3(.355,.33,.31),vec3(.445,.42,.39),slab) +
+         vec3((stone-.5)*.056+grit*.12);
+    base*=1.-.095*track;
+    base=mix(base,vec3(.27,.26,.255)+vec3((stone-.5)*.046+grit*.10),repair*.79);
+    base*=1.-max(.27*seal,.31*tar*(1.-repair));
+    spec=.048+.055*track+.065*max(seal,tar); shin=22.0;
   } else if(m == 25){                                      // worn road marking
     float age=vnoise(vPos.xz*1.17);
     float chips=vnoise(vPos.xz*34.0);
