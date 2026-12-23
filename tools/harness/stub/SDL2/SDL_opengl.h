@@ -66,3 +66,12 @@ void glTexImage2D(GLenum,int,int,int,int,int,GLenum,GLenum,const void*); void gl
 void glPixelStorei(GLenum,int); void glDrawArrays(GLenum,int,int); void glDrawElements(GLenum,int,GLenum,const void*);
 void glPolygonOffset(float,float); void glDrawBuffer(GLenum); void glReadBuffer(GLenum);
 void glReadPixels(int,int,int,int,GLenum,GLenum,void*);
+
+#define GL_NO_ERROR 0
+#define GL_LESS 0x0201
+#define GL_SCISSOR_TEST 0x0C11
+#define GL_READ_FRAMEBUFFER 0x8CA8
+#define GL_DRAW_FRAMEBUFFER 0x8CA9
+void glDepthFunc(GLenum);
+void glScissor(int,int,int,int);
+GLenum glGetError();
