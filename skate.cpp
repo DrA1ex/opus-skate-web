@@ -48,6 +48,7 @@
 #include <vector>
 #include <algorithm>
 #include <functional>
+#include "art/dec23/camera_fields.inc"
 #include <mutex>
 
 #ifndef APIENTRY
@@ -97,6 +98,7 @@ struct GLApi {
 #define X(ret, name, args) ret (APIENTRY* name) args = nullptr;
     GLFUNCS(X)
 #undef X
+    using BlitFn=void(APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, unsigned int, GLenum);BlitFn BlitFramebuffer=nullptr;
     bool load() {
         bool ok = true;
 #define X(ret, name, args)                                                     \
@@ -104,6 +106,7 @@ struct GLApi {
     if (!name) { fprintf(stderr, "Missing GL function gl%s\n", #name); ok = false; }
         GLFUNCS(X)
 #undef X
+        BlitFramebuffer=(BlitFn)SDL_GL_GetProcAddress("glBlitFramebuffer");
         return ok;
     }
 } gl;
@@ -331,7 +334,7 @@ static inline bool glyphPixel(int ch, int x, int y) {
 enum Mat : uint8_t {
     MAT_PLAIN = 0, MAT_BRICK, MAT_WINDOWS, MAT_STONEWIN, MAT_GLASSWALL, MAT_ASPHALT, MAT_SIDEWALK,
     MAT_EMISSIVE, MAT_WOOD, MAT_METAL, MAT_FOLIAGE, MAT_FENCE, MAT_SHOPGLASS, MAT_PAVERS, MAT_AWNING,
-    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK
+    MAT_SKIN, MAT_COURT, MAT_CONCRETE, MAT_GRANITE, MAT_CLOTH, MAT_PAINTED, MAT_WATER, MAT_ROOF, MAT_BRICKBANK, MAT_PLYWOOD, MAT_ROADPAINT, MAT_COURTLINE, MAT_GRIP, MAT_BASINSTONE, MAT_DENIM_PLAYER, MAT_COTTON_PLAYER, MAT_SNEAKER_PLAYER, MAT_DENIM_PELVIS, MAT_FACADE_STONE=39, MAT_AUTOCOAT=40, MAT_AUTOGLASS=41
 };
 
 struct Vtx {
@@ -340,6 +343,13 @@ struct Vtx {
     uint8_t c[4];  // rgb + material id
 };
 
+struct BenchRenderWork {
+    bool enabled=false;int pass=0;uint64_t tri[4]={},draw[4]={},shadowPixels=0,shadowClearPixels=0,reflectionPixels=0,reflectionFrames=0,dynamicVertices=0,fastWorldTriangles=0,fastShadowTriangles=0,materialTriangles=0,orderSwaps=0,uniformHits=0,uniformMiss=0,particleCulled=0,sharedBytes=0,orphanBytes=0,mathSaved=0,cacheEligible=0,cacheReuse=0,cacheMiss=0;bool fastWorld=false,fastShadow=false,materialFast=false;
+};
+static BenchRenderWork benchWork;
+static inline void benchWorkAdd(int indices){
+    if(benchWork.enabled&&indices>0){benchWork.tri[benchWork.pass]+=(uint64_t)indices/3;benchWork.draw[benchWork.pass]++;if(benchWork.fastWorld)benchWork.fastWorldTriangles+=(uint64_t)indices/3;if(benchWork.fastShadow)benchWork.fastShadowTriangles+=(uint64_t)indices/3;if(benchWork.materialFast)benchWork.materialTriangles+=(uint64_t)indices/3;}
+}
 struct MeshBuilder {
     std::vector<Vtx> v;
     std::vector<uint32_t> idx;
@@ -409,34 +419,36 @@ struct MeshBuilder {
     // Cylinder along local Y from 0..h
     void cylinder(const M4& xf, float r, float h, int seg, Col col, uint8_t mat, bool caps = true, float rTop = -1) {
         if (rTop < 0) rTop = r;
-        for (int i = 0; i < seg; i++) {
-            float a0 = TAU * i / seg, a1 = TAU * (i + 1) / seg;
-            V3 d0(std::sin(a0), 0, std::cos(a0)), d1(std::sin(a1), 0, std::cos(a1));
-            V3 p[4] = {xPoint(xf, d0 * r), xPoint(xf, d1 * r), xPoint(xf, d1 * rTop + V3(0, h, 0)), xPoint(xf, d0 * rTop + V3(0, h, 0))};
-            V3 n[4] = {norm(xDir(xf, d0)), norm(xDir(xf, d1)), norm(xDir(xf, d1)), norm(xDir(xf, d0))};
-            quadSmooth(p, n, col, mat);
-            if (caps) {
-                tri(xPoint(xf, V3(0, h, 0)), xPoint(xf, d0 * rTop + V3(0, h, 0)), xPoint(xf, d1 * rTop + V3(0, h, 0)), col, mat);
-                tri(xPoint(xf, V3(0, 0, 0)), xPoint(xf, d1 * r), xPoint(xf, d0 * r), col, mat);
-            }
+        // A wheel may have several coaxial rings. Share their rim vertices,
+        // keeping separate hard cap normals without ten vertices per segment.
+        uint32_t first=(uint32_t)v.size(), stride=caps?4u:2u;
+        uint32_t top=0,bottom=0;
+        if(caps){top=vert(xPoint(xf,V3(0,h,0)),norm(xDir(xf,V3(0,1,0))),col,mat);
+            bottom=vert(xPoint(xf,V3()),norm(xDir(xf,V3(0,-1,0))),col,mat);first+=2;}
+        for(int i=0;i<seg;i++){
+            float a=TAU*i/seg;V3 d(std::sin(a),0,std::cos(a)),n=norm(xDir(xf,d));
+            V3 lo=xPoint(xf,d*r), hi=xPoint(xf,d*rTop+V3(0,h,0));
+            vert(lo,n,col,mat);vert(hi,n,col,mat);
+            if(caps){vert(lo,norm(xDir(xf,V3(0,-1,0))),col,mat);vert(hi,norm(xDir(xf,V3(0,1,0))),col,mat);}
+        }
+        for(int i=0;i<seg;i++){
+            uint32_t p=first+stride*i,q=first+stride*((i+1)%seg);
+            idx.insert(idx.end(),{p,q,q+1,p,q+1,p+1});
+            if(caps)idx.insert(idx.end(),{top,p+3,q+3,bottom,q+2,p+2});
         }
     }
-    // Low-poly ellipsoid
-    void sphere(const M4& xf, V3 rad, int seg, int rings, Col col, uint8_t mat) {
-        auto P = [&](int i, int j) {
-            float th = PI * i / rings, ph = TAU * j / seg;
-            return V3(std::sin(th) * std::sin(ph), std::cos(th), std::sin(th) * std::cos(ph));
-        };
-        for (int i = 0; i < rings; i++)
-            for (int j = 0; j < seg; j++) {
-                V3 u[4] = {P(i, j), P(i + 1, j), P(i + 1, j + 1), P(i, j + 1)};
-                V3 p[4], n[4];
-                for (int k = 0; k < 4; k++) {
-                    p[k] = xPoint(xf, mulv(u[k], rad));
-                    n[k] = norm(xDir(xf, V3(u[k].x / rad.x, u[k].y / rad.y, u[k].z / rad.z)));
-                }
-                quadSmooth(p, n, col, mat);
-            }
+    // Indexed latitude rings keep curved facial details inside the existing
+    // per-skater vertex budget. Cap poles have one vertex, not coincident quads.
+    void sphere(const M4& xf,V3 rad,int seg,int rings,Col col,uint8_t mat) {
+        auto emit=[&](V3 p){return vert(xPoint(xf,mulv(p,rad)),norm(xDir(xf,V3(p.x/rad.x,p.y/rad.y,p.z/rad.z))),col,mat);};
+        uint32_t north=emit(V3(0,1,0)), south=emit(V3(0,-1,0)),first=(uint32_t)v.size();
+        for(int i=1;i<rings;i++){float th=PI*i/rings,st=std::sin(th),ct=std::cos(th);
+            for(int j=0;j<seg;j++){float ph=TAU*j/seg;emit(V3(st*std::sin(ph),ct,st*std::cos(ph)));}}
+        for(int j=0;j<seg;j++){uint32_t p=first+j,q=first+(j+1)%seg;
+            idx.insert(idx.end(),{north,p,q});
+            for(int i=1;i<rings-1;i++){idx.insert(idx.end(),{p,p+(uint32_t)seg,q+(uint32_t)seg,p,q+(uint32_t)seg,q});p+=seg;q+=seg;}
+            idx.insert(idx.end(),{p,south,q});
+        }
     }
     // Pixel text on a plane: 'right' and 'up' are unit vectors, 'px' pixel size. Returns width.
     float text3D(const std::string& s, V3 origin, V3 right, V3 up, float px, Col col, uint8_t mat, float depth = 0) {
@@ -498,12 +510,45 @@ struct GpuMesh {
     void draw() const {
         if (!count) return;
         gl.BindVertexArray(vao);
-        glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, 0);
+        benchWorkAdd(count);glDrawElements(GL_TRIANGLES, count, GL_UNSIGNED_INT, 0);
         gl.BindVertexArray(0);
     }
 };
 
 // ----------------------------------------------------------------------------
+// The index order is unchanged, so equal-depth layers (paint and coping) keep their draw order.
+// A box crossing a plane stays visible. This deliberately does not attempt occlusion culling.
+struct StaticIndexRanges {
+    struct Range { V3 c,e; int first,count; };
+    std::vector<Range> ranges;
+    void build(const MeshBuilder& b,int tris){
+        ranges.clear();int step=tris*3;
+        for(int i=0;i<(int)b.idx.size();i+=step){
+            int end=std::min((int)b.idx.size(),i+step);V3 lo(1e20f,1e20f,1e20f),hi(-1e20f,-1e20f,-1e20f);
+            for(int j=i;j<end;j++){const float* p=b.v[b.idx[j]].p;
+                lo.x=std::min(lo.x,p[0]);lo.y=std::min(lo.y,p[1]);lo.z=std::min(lo.z,p[2]);
+                hi.x=std::max(hi.x,p[0]);hi.y=std::max(hi.y,p[1]);hi.z=std::max(hi.z,p[2]);}
+            ranges.push_back({(lo+hi)*.5f,(hi-lo)*.5f,i,end-i});}
+    }
+    void draw(const GpuMesh& m,const M4& v)const {
+        if(ranges.empty()){m.draw();return;}
+        float planes[6][4];
+        for(int axis=0;axis<3;axis++)for(int s=0;s<2;s++)for(int k=0;k<4;k++)
+            planes[2*axis+s][k]=v.m[4*k+3]+(s?-1.f:1.f)*v.m[4*k+axis];
+        gl.BindVertexArray(m.vao);int first=-1,count=0;
+        auto flush=[&](){if(count){benchWorkAdd(count);glDrawElements(GL_TRIANGLES,count,GL_UNSIGNED_INT,reinterpret_cast<const void*>(sizeof(uint32_t)*(size_t)first));}first=-1;count=0;};
+        for(auto& q:ranges){
+            bool visible=true;for(const auto& p:planes){
+                float c=p[0]*q.c.x+p[1]*q.c.y+p[2]*q.c.z+p[3];
+                float e=std::fabs(p[0])*q.e.x+std::fabs(p[1])*q.e.y+std::fabs(p[2])*q.e.z;
+                if(c+e<-.001f){visible=false;break;}}
+            if(visible){if(first<0)first=q.first;count+=q.count;}else flush();}
+        flush();gl.BindVertexArray(0);
+    }
+};
+static StaticIndexRanges staticRanges;
+static StaticIndexRanges opaqueRanges,complexRanges;
+
 // Shaders (GLSL 3.30 core). All surface detail is procedural.
 // ----------------------------------------------------------------------------
 static const char* WORLD_VS = R"(#version 300 es
@@ -529,35 +574,92 @@ void main(){
 
 // Shared GLSL helpers (noise + sky), prepended to fragment shaders
 static const char* GLSL_COMMON = R"(
-uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyTop; uniform vec3 uSkyHorizon;
-uniform vec3 uGroundCol; uniform vec3 uFogCol; uniform vec3 uCamPos; uniform float uTime; uniform float uFogDensity;
+uniform sampler2D uReviewFields; uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyTop; uniform vec3 uSkyHorizon;
+uniform vec3 uRideContact; uniform vec3 uRideDir; uniform vec3 uGroundCol; uniform vec3 uFogCol; uniform vec3 uCamPos; uniform float uTime; uniform float uFogDensity;
 float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
 float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
   return mix(mix(hash12(i),hash12(i+vec2(1,0)),f.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),f.x), f.y); }
 float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p=p*2.03+vec2(1.7,9.2); a*=0.5; } return s; }
+// Footprints are computed before calling this helper. An exactly-zero
+// existing AA weight has exactly-zero contribution at every neighboring
+// pixel; no resolved material component or derivative is changed.
+float weightedNoise(vec2 p,float w){if(w==0.)return 0.;return (vnoise(p)-.5)*w;}
+float weightedHash(vec2 p,float w){if(w==0.)return 0.;return (hash12(p)-.5)*w;}
 vec3 skyColor(vec3 d){
   float h = clamp(d.y, -1.0, 1.0);
-  vec3 c = mix(uSkyHorizon, uSkyTop, pow(clamp(h,0.0,1.0), 0.55));
+  vec3 c = mix(uSkyHorizon, uSkyTop, pow(clamp(h,0.0,1.0),.66));
   c = mix(c, uFogCol*0.8, clamp(-h*4.0, 0.0, 1.0));
   float s = max(dot(d, uSunDir), 0.0);
+  // Slightly warmer haze on the sun side, bluer clear air away from it.
+  float horizon=1.-smoothstep(.0,.44,abs(h));
+  c+=vec3(.043,.024,.004)*horizon*s*s;
+  c-=vec3(.013,.006,0.)*(1.-s)*max(h,0.);
   c += uSunCol * (pow(s, 900.0)*6.0 + pow(s, 12.0)*0.25 + pow(s,3.0)*0.08);
   return c;
 }
 vec3 applyFog(vec3 col, vec3 p){
   float d = length(p - uCamPos);
-  float f = 1.0 - exp(-d * uFogDensity);
-  f = f*f*(3.0-2.0*f);
+  // Ground haze sits mainly over the near river and traffic routes, not on all roofs.
+  float groundHaze=1.-smoothstep(3.,48.,.5*(p.y+uCamPos.y));
+  float f=1.-exp(-d*uFogDensity*(.80+.42*groundHaze));
+  f=mix(f*f*(3.-2.*f),f,.21*smoothstep(14.,100.,d));
   vec3 fc = uFogCol + uSunCol*0.12*pow(max(dot(normalize(p-uCamPos), uSunDir),0.0), 6.0);
-  return mix(col, fc, clamp(f, 0.0, 1.0));
+  // Distant blocks retain a blue-grey silhouette. Uniform white fog erased their separate tiers.
+  float distant=smoothstep(130.,390.,d);
+  float height=smoothstep(7.,54.,p.y);
+  vec3 air=mix(fc,vec3(.405,.486,.592),distant*(.55+.23*height));
+  col*=mix(vec3(1.),vec3(.74,.82,.92),distant);
+  float trans=mix(f,min(f,.70-.075*height),distant);
+  return mix(col,air,clamp(trans,0.,1.));
 }
 vec3 grade(vec3 c){
-  return clamp(c, 0.0, 1.0);
+  // Preserve hue across bright enamel and sunlit paving instead of clipping each channel.
+  // A daylight print has an exposed middle, not uniformly grey shadows.
+  // Lift neutral building/road midtones while protecting saturated brick and deep blacks.
+  float lum=dot(c,vec3(.2126,.7152,.0722));
+  float chroma=max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b));
+  float shoulder=smoothstep(.42,.91,lum);
+  float raise=.088*smoothstep(.095,.28,lum)*(1.-shoulder)*(1.-.67*smoothstep(.10,.31,chroma));
+  float toe=.032*(1.-smoothstep(.04,.18,lum));
+  c=max(c*(max(0.,lum+raise-toe)/max(.001,lum)),vec3(0.));
+  float peak=max(c.r,max(c.g,c.b));
+  if(peak>.83){float t=peak-.83;float compressed=.83+t/(1.+t*2.1);c*=compressed/peak;}
+  return clamp(c,0.,1.);
+}
+)";
+
+// Shared procedural foliage cutout. Four pairs of tapered, asymmetrical
+// leaflets read as an open spray, not a transparent sphere. Both lighting
+// and shadow programs evaluate precisely the same alpha decision.
+static const char* CANOPY_MASK_GLSL = R"(
+float canopyLeafField(vec2 p,float bias){
+  float cover=0.;
+  float vein=(1.-smoothstep(.012,.026,abs(p.x+.035*p.y)))*step(-.97,p.y)*step(p.y,.92);
+  for(int i=0;i<4;i++){
+    float f=float(i);
+    float taper=1.-f*.12;
+    float side=p.x<0.?-1.:1.;
+    vec2 center=vec2(.34*taper*side,-.60+f*.42+.058*side);
+    vec2 q=p-center;
+    // Rotate the blade upward/outward and pointed tips taper towards the margins.
+    vec2 a=vec2(side*.86,.50),b=vec2(-.50,side*.86);
+    vec2 z=vec2(dot(q,a)/(.34*taper),dot(q,b)/(.15*taper));
+    float l=z.x*z.x+z.y*z.y*(1.+abs(z.x)*.5);
+    float notch=.055*sin(z.x*18.+bias*16.)*sin(z.y*13.+f);
+    cover=max(cover,1.-(l+notch));
+  }
+  vec2 tip=(p-vec2(-.018,.85))/vec2(.14,.20);
+  cover=max(cover,1.-dot(tip,tip));
+  return max(cover,vein*.45);
 }
 )";
 
 static const char* WORLD_FS_MAIN = R"(
 in vec3 vPos; in vec3 vNrm; in vec3 vCol; flat in int vMat; in vec4 vLight; in float vClip;
-uniform sampler2DShadow uShadow; uniform float uShadowTexel;
+uniform sampler2DShadow uShadow; uniform sampler2D uFigureMicrotexture; uniform float uShadowTexel;
+uniform sampler2D uSurfaceGrain;
+uniform sampler2D uGroundAO;
+uniform vec3 uRideWheel[4];
 out vec4 fragColor;
 
 float shadowAt(vec3 n){
@@ -567,9 +669,13 @@ float shadowAt(vec3 n){
   // The tighter polishing bias aliases on large near-vertical receivers.
   // Keep the conservative original bias while retaining the wider PCF kernel.
   float ndl = clamp(dot(n,uSunDir), 0.0, 1.0);
-  float bias = 0.00060 + 0.00160 * (1.0 - ndl);
+  // Thin wheel and board shadows must meet the contact surface. The caster
+  // already has slope-scaled offset; the high receiver bias is needed only
+  // on grazing facades, not on pavements where it detached the whole board.
+  float bias = mix(.00060+.00160*(1.-ndl), .000065+.00012*(1.-ndl),
+                   smoothstep(.72,.96,n.y));
   float dist = length(vPos - uCamPos);
-  float r = uShadowTexel * mix(1.15, 2.15, smoothstep(18.0, 85.0, dist));
+  float r = uShadowTexel * mix(.65, 2.8, smoothstep(5.0, 60.0, dist));
 
   float s = texture(uShadow, vec3(p.xy, p.z - bias)) * 2.0;
   s += texture(uShadow, vec3(p.xy + vec2( 0.35,  0.95)*r, p.z - bias));
@@ -603,6 +709,71 @@ float bayer4(vec2 p){
   );
   return (m[i] + 0.5) / 16.0;
 }
+// Cheap street-level reflection: the same directional sky drives all panes;
+ // opposite blocks occlude the low horizon instead of mirroring bright sky down to the sill.
+vec3 facadePane(vec3 r, float height, float tint){
+  float az = atan(r.z, r.x);
+  float skyline = 0.12 + 0.19*vnoise(vec2(az*7.0+1.6,4.0)) - min(height*0.0045,0.22);
+  float above = smoothstep(skyline-0.022,skyline+0.022,r.y);
+  vec3 block = mix(vec3(0.13,0.15,0.16),vec3(0.28,0.29,0.28),tint);
+  // The opposite block has parapets and windows; rays agree across adjacent panes.
+  vec2 farUV=vec2(az*22.,(r.y*30.+height*.10)); vec2 u=fract(farUV);
+  vec2 aa=min(fwidth(farUV),vec2(.16));
+  vec2 rows=smoothstep(vec2(.13,.21)-aa,vec2(.22,.32)+aa,u)*
+       (1.-smoothstep(vec2(.67,.75)-aa,vec2(.76,.83)+aa,u));
+  float lit=hash12(floor(farUV));
+  block=mix(block,mix(vec3(.073,.10,.118),vec3(.29,.30,.27),lit),rows.x*rows.y*.68);
+  // Clear urban skies reflect a cool glass column; broad roof edge has depth.
+  // Never rely on a screen-space photograph or bake a particular camera angle.
+  vec3 sky=skyColor(r)*vec3(.53,.65,.82);
+  float reflectionEdge=smoothstep(.04,.12,r.y-skyline+.025*sin(az*13.0));
+  vec3 reflected=mix(block*vec3(.74,.81,.88),sky,reflectionEdge);
+  return reflected;
+}
+// Flat facade quads describe real recessed bays in their own wall coordinates.
+// The recess and its lintel have different light exposure; do not emboss a
+// screen-space grid (it shimmers in motion and cannot register to the sash).
+vec3 masonryBay(vec3 c, vec2 uv, vec2 cell, vec2 size, float sill, float course){
+  vec2 q=vec2(uv.x,uv.y-4.8);
+  vec2 p=mod(q,cell)-vec2(cell.x*.5,sill);
+  vec2 aa=max(fwidth(uv),vec2(.002));
+  float span=1.0-smoothstep(size.x*.5+.11-aa.x,size.x*.5+.14+aa.x,abs(p.x));
+  float lintel=span*(1.0-smoothstep(.08-aa.y,.09+aa.y,abs(p.y-size.y-.11)));
+  float ledge=span*(1.0-smoothstep(.057-aa.y,.069+aa.y,abs(p.y+.06)));
+  float lipShade=span*(1.0-smoothstep(.07,.18+aa.y,abs(p.y+.17)));
+  c=mix(c,c*.72+vec3(.105,.092,.073),lintel);
+  c=mix(c,c*.7+vec3(.21,.19,.16),ledge);
+  c*=1.0-.17*lipShade;
+  // Water tracks below sills. Keep these metre-scale marks after the
+  // individual brick courses have faded into the distance.
+  float drip=span*smoothstep(.42,.82,vnoise(vec2(uv.x*4.8,course*1.6)));
+  float under=max(0.,-.10-p.y),runoff=exp(-under*3.1)*smoothstep(.03,.13,under);
+  float lip=(1.-smoothstep(.0,.08+aa.y,abs(p.y+.12)))*span;
+  return c*(1.-.09*drip*runoff-.075*lip);
+}
+vec3 blockBase(vec3 c,vec2 uv){
+  // Scored rusticated basement course and inset bays on non-shop ground floors.
+  vec2 uvb=vec2(uv.x/1.26,uv.y/.54);
+  uvb.x+=.5*mod(floor(uvb.y),2.0);
+  vec2 e=min(fract(uvb),1.0-fract(uvb));
+  vec2 aa=max(fwidth(uv)/vec2(1.26,.54),vec2(.001));
+  vec2 joint=smoothstep(vec2(.012,.024)-aa,vec2(.012,.024)+aa,e);
+  float bay=1.0-smoothstep(.58,.68,abs(mod(uv.x,3.55)-1.775));
+  float head=1.0-smoothstep(.012,.06+fwidth(uv.y),max(.70-uv.y,uv.y-2.85));
+  float bars=smoothstep(.025,.075+aa.x,abs(mod(uv.x,3.55)-1.775));
+  vec3 wall=mix(c,vec3(.49,.43,.36),.36)*(.75+.25*joint.x*joint.y);
+  vec3 pane=mix(vec3(.20,.20,.18),vec3(.12,.16,.17),bars);
+  float px=mod(uv.x,3.55)-1.775;
+  float sillGap=smoothstep(.70,.77,uv.y)*(1.-smoothstep(2.69,2.85,uv.y));
+  // Shallow lintel and a dark recess at the top. Sky reflection belongs primarily to the upper pane.
+  float reveal=smoothstep(.0,.13,.61-abs(px))*sillGap;
+  float glassSky=smoothstep(.9,2.54,uv.y)*(.74+.26*vnoise(vec2(uv.x*.46,1.7)));
+  pane=mix(pane*.65,pane*vec3(1.12,1.22,1.34)+vec3(.11)*glassSky,reveal);
+  float transom=1.-smoothstep(.012,.036+fwidth(uv.y),abs(uv.y-2.27));
+  pane*=1.-.33*transom;
+  wall+=vec3(.068,.056,.039)*bay*(1.-smoothstep(.015,.083,abs(uv.y-.66)));
+  return mix(wall,pane,bay*head);
+}
 // returns window mask (0 wall, 1 glass, 2 frame); id = unique window id
 float windowMask(vec2 uv, float cellW, float floorH, float y0, float winW, float winH, float sill, out vec2 id, out vec2 local){
   vec2 q = vec2(uv.x / cellW, (uv.y - y0) / floorH);
@@ -612,8 +783,9 @@ float windowMask(vec2 uv, float cellW, float floorH, float y0, float winW, float
   if(uv.y < y0) return 0.0;
   if(local.x < 0.0 || local.x > 1.0 || local.y < 0.0 || local.y > 1.0) return 0.0;
   vec2 e = min(local, 1.0-local) * vec2(winW, winH);
-  if(min(e.x,e.y) < 0.07) return 2.0;
-  if(abs(local.y-0.55)*winH < 0.035) return 2.0;          // sash bar
+  // A narrow dark jamb and meeting rail: avoid swallowing the aperture in a gray outline.
+  if(min(e.x,e.y) < 0.042) return 2.0;
+  if(abs(local.y-0.55)*winH < 0.023) return 2.0;          // sash bar
   return 1.0;
 }
 void main(){
@@ -622,6 +794,7 @@ void main(){
   if(!gl_FrontFacing) n = -n;
   vec3 base = vCol;
   float spec = 0.04, shin = 24.0, emit = 0.0, refl = 0.0, wrap = 0.0;
+  float surfaceAlpha=1.;
   float bump = 0.0, bumpAmt = 0.0;
   bool horiz = abs(n.y) > 0.6;
   vec2 fuv = horiz ? vPos.xz : vec2(abs(n.x) > abs(n.z) ? vPos.z : vPos.x, vPos.y);
@@ -632,7 +805,7 @@ void main(){
     float row = floor(b.y);
     b.x += mod(row, 2.0) * 0.5;
     vec2 bi = floor(b), bf = fract(b);
-    vec2 fwb = max(fwidth(b), vec2(1e-4));
+    vec2 fwb = max(fwidth(m == 23 ? vPos.xz * vec2(4.4,8.) : fuv * vec2(4.4,13.)),vec2(1e-4));
     float pixelFootprint = max(fwb.x, fwb.y);
 
     // Fade brick-scale variation before it reaches the pixel-frequency range.
@@ -640,7 +813,7 @@ void main(){
     // to crawl even though the mortar edge itself was anti-aliased.
     // Fade brick-level detail well before individual courses approach pixel size.
     // The staggered rows otherwise collapse into diagonal moire on mid-distance facades.
-    float detail = 1.0 - smoothstep(0.025, 0.08, pixelFootprint);
+    float detail = 1.0 - smoothstep(0.16, 0.67, pixelFootprint);
 
     float mortarX = 1.0 - smoothstep(0.05 - fwb.x, 0.05 + fwb.x, bf.x);
     float mortarY = 1.0 - smoothstep(0.14 - fwb.y, 0.14 + fwb.y, bf.y);
@@ -653,56 +826,205 @@ void main(){
 
     // Broad facade variation only; unlike per-brick noise this remains stable
     // when the building occupies relatively few pixels.
+    if(m!=23) {
+      // Fired clay: flecked faces and a narrow, darker recessed mortar shoulder.
+      float fp=max(fwidth(fuv.x),fwidth(fuv.y));
+      float tooth=(vnoise(fuv*49.)-.5)*(1.-smoothstep(.15,.95,fp*49.));
+      float wash=vnoise(vec2(fuv.x*1.1,fuv.y*.27));
+      base=mix(base,vec3(.39,.30,.248),.08+.08*wash)+vec3(.105,.085,.064)*tooth;
+      base*=1.-.12*mortar;
+      float realClay=texture(uFigureMicrotexture,fuv/vec2(1.05,1.30)).r-.5;
+      // The sampled photo's unshadowed fired-clay detail is independent of our geometric mortar.
+      base=base*(1.+realClay*1.13)+vec3(.11,.055,.018)*(realClay*.75);
+      bump=realClay*.45; bumpAmt=.009;
+    }
     float facadeNoise = fbm(fuv*0.18);
-    base *= 0.94 + 0.10*facadeNoise;
+    base *= .84+.24*facadeNoise;
+    if(m==23){
+      float fp=max(fwidth(vPos.x),fwidth(vPos.z));
+      float tooth=(vnoise(vPos.xz*53.)-.5)*(1.-smoothstep(.2,1.0,fp*53.));
+      float wear=vnoise(vPos.xz*vec2(.71,2.1));
+      base=mix(base,vec3(.48,.393,.33),.17+.11*wear)+vec3(tooth*.09);
+      float realG=texture(uSurfaceGrain,vPos.xz/.89).b-.5;
+      base=mix(base,vec3(.47,.291,.222),.40)+vec3(.81*realG);
+      float fineClay=texture(uSurfaceGrain,vPos.xz/.38).r-.5;
+      base+=vec3(.26*fineClay);
+      base=mix(base,vec3(.50,.446,.379),mortar*.8);
+      base*=.88+.20*hash12(bi);
+      base=mix(base,vec3(.55,.497,.43),mortar*.57);
+      // A tiny chipped arris between face and recessed mortar.
+      base-=vec3(.035,.022,.015)*mortar;
+      bump=realG;bumpAmt=.016;
+      base*=1.-.05*mortar;spec=.05+.055*wear;
+    }
+    if(m==2) {
+      if(fuv.y<4.8) base=blockBase(base,fuv);
+      else base=masonryBay(base,fuv,vec2(2.7,3.3),vec2(1.25,1.85),.75,floor((fuv.y-4.8)/3.3));
+    }
     if(m == 2){
       vec2 id, lc; float w = windowMask(fuv, 2.7, 3.3, 4.8, 1.25, 1.85, 0.75, id, lc);
-      if(w > 1.5){ base = mix(vec3(0.85,0.83,0.78), vec3(0.18,0.2,0.22), step(0.5, hash12(id*3.1+7.0))); spec = 0.1; }
+      if(w > 1.5){
+        float age=hash12(id+8.);
+        base=mix(vec3(.045,.039,.030),vec3(.105,.077,.055),age);
+        spec=.028;bumpAmt=0.;
+      }
       else if(w > 0.5){
         float r = hash12(id + floor(vPos.x*0.01)*13.0 + floor(vPos.z*0.01)*7.0);
-        vec3 glass = vec3(0.10,0.13,0.17) + vec3(0.05)*step(0.6,lc.y);
-        if(r < 0.22) { base = vec3(1.0,0.78,0.45) * (0.55 + 0.4*hash12(id+3.0)); emit = 0.75; }
-        else if(r < 0.35) { base = mix(vec3(0.75,0.72,0.62), glass, step(0.35, lc.x) * step(lc.x, 0.65)); }  // curtains
-        else { base = glass; refl = 0.55; spec = 0.9; shin = 90.0; }
+        float shade = step(0.72,r)*smoothstep(0.36+0.40*hash12(id+3.0),0.83,lc.y);
+        vec3 pane = facadePane(reflect(-V,n),vPos.y,r);
+        base = mix(pane,vec3(0.53,0.48,0.39),shade*0.78);
+        base *= .58+.42*smoothstep(.025,.16,min(min(lc.x,1.-lc.x),1.-lc.y)); // deep reveal beneath lintel
+        float windowFoot=max(fwidth(lc.x),fwidth(lc.y));
+        float slats=(.5+.5*cos(lc.y*220.))*(1.-smoothstep(.55,.85,windowFoot*42.));
+        float shadePanel=step(.51,r)*smoothstep(.20,.235,lc.y);
+        base=mix(base,vec3(.40,.375,.327)*(.91+.14*slats),shadePanel*.69);
+        base*=.91+.09*smoothstep(.01,.11,min(lc.x,1.-lc.x));
+        emit=0.57; spec=0.62; shin=95.0;bumpAmt=0.;
       }
     }
   } else if(m == 3){                                        // limestone with windows
     float cy = fuv.y / 0.62;
     float course = step(0.94, fract(cy)) * (1.0 - smoothstep(0.15, 0.4, fwidth(cy)));
-    base *= (0.9 + 0.12*fbm(fuv*1.3)) * (1.0 - course*0.18);
+    float dust=vnoise(vec2(fuv.x*.7,fuv.y*.21));
+    float tooth=(vnoise(fuv*43.)-.5)*(1.-smoothstep(.16,1.,max(fwidth(fuv.x),fwidth(fuv.y))*43.));
+    base*=(.89+.10*dust+.09*tooth)*(1.-course*.13);
+    float realStone=texture(uFigureMicrotexture,fuv/vec2(1.7,1.2)).g-.5;
+    base=mix(base,vec3(.60,.54,.465),.15)+vec3(realStone*.28);
+    bump=.3*realStone;bumpAmt=.005;
+    if(fuv.y<4.8) base=blockBase(base,fuv);
+    else base=masonryBay(base,fuv,vec2(3.0,3.6),vec2(1.4,2.3),.7,floor((fuv.y-4.8)/3.6));
     vec2 id, lc; float w = windowMask(fuv, 3.0, 3.6, 4.8, 1.4, 2.3, 0.7, id, lc);
-    if(w > 1.5){ base = vec3(0.25,0.24,0.22); }
+    if(w > 1.5){ base=vec3(.046,.048,.045);spec=.025;bumpAmt=0.; }
     else if(w > 0.5){
-      float r = hash12(id + 17.0);
-      if(r < 0.18){ base = vec3(1.0,0.85,0.55)*0.8; emit = 0.7; }
-      else { base = vec3(0.1,0.12,0.15); refl = 0.6; spec = 0.9; shin = 90.0; }
+      float r=hash12(id+17.0);
+      base=facadePane(reflect(-V,n),vPos.y,r);
+      float slats=(.5+.5*cos(lc.y*220.))*(1.-smoothstep(.009,.021,max(fwidth(lc.x),fwidth(lc.y))));
+      float shadePanel=step(.49,r)*smoothstep(.20,.235,lc.y);
+      base=mix(base,vec3(.43,.412,.382)*(.90+.16*slats),shadePanel*.81);
+      base*=.64+.36*smoothstep(.025,.12,min(min(lc.x,1.-lc.x),1.-lc.y));
+      emit=0.56; spec=0.65; shin=100.0;bumpAmt=0.;
     }
-  } else if(m == 4){                                        // glass curtain wall
-    vec2 q = vec2(fuv.x / 1.6, fuv.y / 3.4);
-    vec2 f = fract(q), id = floor(q);
-    float mull = (f.x < 0.04 || f.y < 0.03) ? 1.0 : 0.0;
-    base = mix(vec3(0.16,0.23,0.30) * (0.85 + 0.3*hash12(id)), vec3(0.55,0.57,0.6), mull);
-    if(mull < 0.5){ refl = 0.75; spec = 1.2; shin = 140.0; if(hash12(id*1.7) < 0.05){ base = vec3(0.8,0.78,0.66); emit = 0.35; refl=0.3; } }
+  } else if(m == 4){                                        // curtain wall: reflected block, spandrel, mullion
+    vec2 q=vec2(fuv.x/1.6,fuv.y/3.4), f=fract(q), id=floor(q);
+    vec2 e=min(f,1.0-f), fw=max(fwidth(q),vec2(0.0001));
+    float bars=1.0-min(smoothstep(0.010-fw.x,0.018+fw.x,e.x),smoothstep(0.006-fw.y,0.011+fw.y,e.y));
+    float tint=hash12(id);
+    // Approximate the opposite block at finite depth, not a featureless
+    // horizon gradient. As the viewer passes, neighbouring panes agree
+    // about the same facade; individual sheets introduce only slight waviness.
+    vec3 ray=reflect(-V,n);
+    float travel=48.0/max(.32,abs(dot(ray,n)));
+    vec3 hit=vPos+ray*travel;
+    vec2 backdrop=vec2(abs(n.x)>abs(n.z)?hit.z:hit.x,hit.y);
+    backdrop.x+=(tint-.5)*.24;
+    float blockID=floor(backdrop.x/11.0);
+    float roof=9.0+12.0*hash12(vec2(blockID,4.0));
+    vec2 opposite=backdrop/vec2(2.8,3.3), of=fract(opposite);
+    vec2 ow=fwidth(opposite);
+    vec2 glazing=smoothstep(vec2(.20,.24)-ow,vec2(.24,.28)+ow,of)*
+                 (1.0-smoothstep(vec2(.71,.81)-ow,vec2(.76,.85)+ow,of));
+    vec3 block=mix(vec3(.24,.235,.22),vec3(.39,.34,.29),hash12(vec2(blockID,9.0)));
+    block=mix(block,vec3(.14,.20,.23),glazing.x*glazing.y*.84);
+    vec3 sky=skyColor(ray)*vec3(.43,.50,.55);
+    vec3 reflected=mix(block,sky,smoothstep(roof-.24,roof+.24,hit.y));
+    // Office partitions and ceiling slots seen faintly through the glazing.
+    float sight=clamp(dot(V,n),0.,1.);
+    float slat=1.0-smoothstep(.018,.056+fw.y,abs(f.y-.79));
+    float interior=.18+.10*hash12(id+4.)+.18*slat;
+    vec3 pane=mix(reflected,vec3(interior*.85,interior*.94,interior),sight*.32);
+    float spandrel=1.0-smoothstep(.12-fw.y,.13+fw.y,f.y);
+    pane*=1.0-.17*spandrel;
+    float opaque=1.0-step(.05,hash12(id*1.7)); // original non-glazed infill
+    pane=mix(pane,vec3(.69,.65,.56)*(.95+.06*tint),opaque);
+    base=mix(pane*(.96+tint*.07),vec3(.53,.53,.49),bars*.90);
+    spec=mix(.78,.15,max(bars,opaque)); shin=105.; emit=(1.-bars*.75)*(.68-.35*opaque);
   } else if(m == 5){                                        // asphalt
-    float nz = fbm(vPos.xz * 0.9);
-    base *= 0.78 + 0.35*nz;
-    base *= 0.93 + 0.14*vnoise(vPos.xz*9.0);
-    float asphaltPatch = smoothstep(0.62, 0.66, fbm(vPos.xz*0.12 + 4.0));
-    base = mix(base, base*0.72, asphaltPatch);
-    float crack = smoothstep(0.006, 0.0, abs(fbm(vPos.xz*0.5+11.0) - 0.5)) * step(0.62, vnoise(vPos.xz*0.3));
-    base *= 1.0 - crack*0.25;
+    vec2 p = vPos.xz;
+    // Ageing binder, oxidised shoulders, compacted wheel paths, and tar-filled cracks.
+    // These are world-space fields, so the road does not swim when the skater moves.
+    float slab = vnoise(p*.23), stone = vnoise(p*6.6);
+    float fine = 1.0-smoothstep(.22,1.15,max(fwidth(p.x),fwidth(p.y))*29.0);
+    float grit=weightedNoise(p*29.0,fine);
+    // Small mineral grains only resolve near the camera, never on a distant road.
+    vec2 chipsUV=p*99.;float chipAA=1.-smoothstep(.19,1.08,max(fwidth(chipsUV.x),fwidth(chipsUV.y)));
+    float facets=weightedHash(floor(chipsUV),chipAA);
+    float trafficAxis = (abs(p.x)<9.0 && abs(p.y)>7.0) ? p.x : p.y;
+    float lane = abs(fract(trafficAxis/4.5+.5)-.5)*4.5;
+    float track = 1.0-smoothstep(.32,.89,abs(lane-.81));
+    float crackField = vnoise(p*.44) + .13*vnoise(p*2.9);
+    float crackDist = abs(crackField-.53);
+    float tar = (1.0-smoothstep(.004,.012+fwidth(crackField)*.65,crackDist)) *
+                smoothstep(.34,.66,slab);
+    // Utility crews cut local rectangular bays, then resurface them with
+    // younger, darker aggregate. Make their scale independent of the grit.
+    vec2 grid=p/vec2(8.7,13.3), cell=floor(grid), local=fract(grid);
+    float pick=hash12(cell+8.), turn=hash12(cell+23.);
+    vec2 center=vec2(.34+.27*turn,.35+.21*hash12(cell+46.));
+    vec2 extent=vec2(.75+1.5*turn,1.15+1.85*pick);
+    vec2 edge=abs((local-center)*vec2(8.7,13.3))-extent;
+    float boundary=max(edge.x,edge.y)+(stone-.5)*.064;
+    float px=max(max(fwidth(p.x),fwidth(p.y)),.009);
+    float repair=(1.-smoothstep(-px,px,boundary))*step(.62,pick);
+    float seal=(1.-smoothstep(.028,.065+px,abs(boundary)))*step(.62,pick);
+    base=mix(vec3(.355,.33,.31),vec3(.445,.42,.39),slab) +
+         vec3((stone-.5)*.051+grit*.094+facets*.105);
+    base*=1.-.095*track;
+    base=mix(base,vec3(.27,.26,.255)+vec3((stone-.5)*.046+grit*.10),repair*.79);
+    base*=1.-max(.22*seal,.23*tar*(1.-repair));
+    // Physical aggregate scale: 128 texels span roughly a 0.85 m patch.
+    float photo=(texture(uSurfaceGrain,p/0.85).r-.5);
+    float gravel=photo*1.25;
+    base=mix(base,vec3(.30,.295,.286),.64)+vec3(gravel);
+    bump=photo;bumpAmt=.024;
+    spec=.048+.055*track+.065*max(seal,tar); shin=22.0;
+  } else if(m == 25){                                      // worn road marking
+    float age=vnoise(vPos.xz*1.17);
+    float fine=1.0-smoothstep(.25,1.0,max(fwidth(vPos.x),fwidth(vPos.z))*34.0);
+    float chips=fine==0.?.5:vnoise(vPos.xz*34.0);
+    float exposed=smoothstep(.28,.72,age);
+    float missing=smoothstep(.42,.77,chips)*fine*(.17+.66*exposed);
+    float abrasion=(vnoise(vPos.xz*4.7)-.5)*.065;
+    base=mix(base*vec3(.87,.86,.81)+vec3(abrasion),vec3(.40,.39,.37),.14+missing*.81);
+    base+=vec3((chips-.5)*.052*fine);
+    float photo=texture(uSurfaceGrain,vPos.xz/.85).r-.5;
+    // Coarse chips have distinct mineral material below; opacity is not artificial uniform grey.
+    float grainMask=smoothstep(.12,.42,vnoise(vPos.xz*4.8));
+    float peel=smoothstep(.46,.79,vnoise(vPos.xz*69.)+photo*.84)*grainMask;
+    peel=max(peel,.46*smoothstep(.50,.74,vnoise(vPos.xz*24.1))*grainMask);
+    base=mix(base,vec3(.30,.295,.286)+photo*.8,peel*.69);
+    base+=photo*.24;
+    spec=.035; shin=18.0;
   } else if(m == 6){                                        // sidewalk slabs
     vec2 g = vPos.xz / 1.52;
     vec2 gi = floor(g), gf = fract(g);
     vec2 fwg = fwidth(g);
     float aa = 1.0 - smoothstep(0.02, 0.06, max(fwg.x, fwg.y));
-    float joint = (gf.x < 0.012 || gf.y < 0.012 || gf.x > 0.988 || gf.y > 0.988) ? 1.0 : 0.0;
+    vec2 edge=min(gf,1.-gf);
+    float edgeDist=min(edge.x,edge.y),foot=max(.00065,min(fwg.x,fwg.y)*.65);
+    float joint=1.-smoothstep(.0025-foot,.0055+foot,edgeDist);
+    float lip=(1.-smoothstep(.004,.012+foot,edgeDist))*(1.-joint);
+    float stoneGr=weightedNoise(vPos.xz*61.,1.-smoothstep(.16,1.0,max(fwg.x,fwg.y)*92.7));
     float concrete = fbm(vPos.xz*2.0);
     base *= 0.86 + 0.16*hash12(gi) + 0.1*concrete;
-    base *= 1.0 - joint*0.45*aa;
+    base *= 1.0 - joint*.43*aa;
+    base += vec3(.024,.022,.018)*lip*aa + vec3(stoneGr*.101);
     vec2 gc = floor(vPos.xz * 3.0);
-    if(hash12(gc) > 0.975){ vec2 d = fract(vPos.xz*3.0)-0.5; if(dot(d,d) < 0.06) base *= 0.55; }   // gum
-    bump = concrete; bumpAmt = 0.016;
+    if(hash12(gc)>.977){ // Faint irregular stains, not uniformly round black stamps.
+      vec2 d=(fract(vPos.xz*3.)-.5)*vec2(.81,1.24);
+      float stain=1.-smoothstep(.023,.055+max(fwg.x,fwg.y),dot(d,d));
+      base*=1.-.21*stain*aa;
+    }
+    float broom=.5+.5*cos((vPos.x*.62+vPos.z)*176.+concrete*3.);
+    base*=1.+(broom-.5)*.024*(1.-smoothstep(.004,.024,max(fwg.x,fwg.y)));
+    float photo=texture(uSurfaceGrain,vPos.xz/.63).g-.5;
+    base=mix(base,vec3(.535,.51,.485),.78)+vec3(photo*1.72);
+    // Mineral pits and small irregular chips on the slab edge.
+    float pits=smoothstep(.15,.31,abs(photo));
+    base*=1.-.20*pits;
+    // Material blend must not dilute the original slab expansion joints.
+    base*=1.-.32*joint*aa;
+    base+=vec3(.014)*lip*aa;
+    bump=photo+.25*concrete;bumpAmt=.02;
     spec = 0.03; shin = 22.0;
   } else if(m == 7){ emit = 1.0; }
   else if(m == 8){                                          // wooden planks (along x)
@@ -715,53 +1037,413 @@ void main(){
     bump = grain; bumpAmt = 0.018;
     spec = 0.05; shin = 28.0;
   } else if(m == 9){ spec = 0.8; shin = 60.0; base *= 0.9 + 0.1*vnoise(fuv*20.0); }
-  else if(m == 10){                                         // foliage
-    float nz = fbm(vPos.xz*3.0 + vPos.y*2.0);
-    base *= 0.6 + 0.8*nz; wrap = 0.5;
-  } else if(m == 11){                                       // chain-link fence (cutout)
-    vec2 q = fuv * 14.0;
-    vec2 r = vec2(q.x + q.y, q.x - q.y);
-    vec2 fwq = fwidth(r);
-    float fw = max(fwq.x, fwq.y);
-
-    if(fw > 0.28){
-      // Match the transparent distant behaviour from main, but use an ordered
-      // 4x4 screen pattern instead of random hash noise. Roughly one third of
-      // fragments survive, so the fence remains visibly open instead of turning
-      // into a dark quad.
-      if(bayer4(gl_FragCoord.xy) > 0.34) discard;
-    } else {
-      vec2 f = abs(fract(r) - 0.5);
-      if(min(f.x, f.y) > 0.09) discard;
-    }
-
-    spec = 0.45; shin = 36.0;
+  else if(m == 10){  // branching leaf spray, with matching cutout shadow
+    vec2 uv=vCol.rg*2.-1.;float field=canopyLeafField(uv,vCol.b);
+    if(field<.025)discard;
+    // The tiny leaf cards are double-sided and sunlight partially transmits through.
+    // Tone varies per fork and edge pigment, not per faceted sphere.
+    float vitality=vCol.b;
+    vec3 deep=vec3(.120,.175,.064),green=vec3(.326,.387,.135);
+    vec3 sap=mix(deep,green,smoothstep(.04,.96,vitality));
+    float localGrain=vnoise(uv*vec2(23.,31.)+vPos.xz*.08);
+    float translucent=.14+.25*pow(max(0.,dot(-n,uSunDir)),1.5);
+    base=sap*(.79+.31*localGrain);
+    base+=sap*translucent*vec3(.86,1.04,.42);
+    // Warm leaf margins and veins are small, avoid making the crown neon.
+    base+=vec3(.067,.058,.018)*(1.-smoothstep(.025,.25,field))*.70;
+    wrap=.46;spec=.025;shin=17.;
+  } else if(m == 11){ // Antialiased, genuinely open galvanized chain-link.
+    vec2 q=fuv*7.0,r=vec2(q.x+q.y,q.x-q.y);
+    // Exact 1D box integral of a periodic wire bar. The screen-space footprint
+    // supplies coverage even when several openings fall within a single pixel.
+    const float halfWire=.072;
+    vec2 fwFull=max(fwidth(r),vec2(.0001));
+    vec2 fw=max(sqrt(dFdx(r)*dFdx(r)+dFdy(r)*dFdy(r))*.72,vec2(.0001));
+    fw=mix(fw,fwFull,smoothstep(.72,1.4,fwFull));
+    vec2 a=r-fw*.5,b=r+fw*.5;
+    vec2 ia=floor(a)*(2.*halfWire)+clamp(fract(a)-(.5-halfWire),0.,2.*halfWire);
+    vec2 ib=floor(b)*(2.*halfWire)+clamp(fract(b)-(.5-halfWire),0.,2.*halfWire);
+    vec2 cov=clamp((ib-ia)/fw,0.,1.);
+    surfaceAlpha=1.-(1.-cov.x)*(1.-cov.y);
+    // This mesh blends after opaque depth with depth writes disabled. At
+    // exactly zero coverage the original source-alpha blend is a no-op.
+    if(surfaceAlpha==0.)discard;
+    // Oxidised dark wire; the broad supports retain separate metallic material.
+    // Gentle highlight on the core remains integrated over its true projected area.
+    float shade=vnoise(fuv*vec2(.53,.72));
+    // The thin galvanized highlight occupies only a fraction of the wire.
+    // Box-filter the highlight separately; it must not turn into white pixels.
+    vec2 hia=floor(a)*.044+clamp(fract(a)-.502,0.,.044);
+    vec2 hib=floor(b)*.044+clamp(fract(b)-.502,0.,.044);
+    vec2 hc=clamp((hib-hia)/fw,0.,1.);
+    float shine=(1.-(1.-hc.x)*(1.-hc.y))/max(.001,surfaceAlpha);
+    vec3 wireMat=mix(vec3(.13,.135,.125),vec3(.22,.225,.21),shade);
+    base=mix(wireMat,vec3(.97,.98,.89),clamp(shine*1.35,0.,.95));
+    spec=.09;shin=34.;
   } else if(m == 12){                                       // shop window glass
-    vec3 R = reflect(-V, n);
-    float fr = 0.25 + 0.75*pow(1.0 - max(dot(n, V), 0.0), 3.0);
-    vec3 inside = vec3(0.16,0.13,0.1) + vec3(0.5,0.4,0.25)*smoothstep(0.55,0.75,fbm(fuv*vec2(1.5,3.0)));
-    inside += vec3(0.6,0.55,0.4)*smoothstep(3.6, 4.2, vPos.y);
-    base = mix(inside, skyColor(R)*0.8, fr*0.7);
-    emit = 0.55; spec = 1.0; shin = 120.0;
+    vec3 R = reflect(-V,n);
+    // View through the glass at a separate, recessed display plane. Vertical
+    // mullions stay on the street plane while shelves move behind them.
+    vec3 behind = vPos - V*min(3.8,1.05/max(.22,abs(dot(V,n))));
+    vec2 g=vec2(abs(n.x)>abs(n.z)?behind.z:behind.x,behind.y);
+    vec2 bay=vec2(g.x/.15,(g.y-.28)/.65);
+    vec2 id=floor(bay), f=fract(bay);
+    float stock=hash12(id+floor(vec2(vPos.x+vPos.z)*.05));
+    vec3 jars=mix(vec3(.32,.23,.17),vec3(.59,.53,.39),stock);
+    jars=mix(jars,vec3(.28,.36,.33),step(.74,stock));
+    float item=step(.16,stock)*smoothstep(.035,.10,f.x)*(1.0-smoothstep(.82,.94,f.x))*
+               (1.0-smoothstep(.44+.42*stock,.53+.42*stock,f.y));
+    float shelf=1.0-smoothstep(.02,.08,f.y);
+    float stacked=smoothstep(.12,.45,g.y)*(1.0-smoothstep(2.40,2.77,g.y));
+    vec3 inside=mix(vec3(.16,.145,.12),jars,stacked*item*.83);
+    inside=mix(inside,vec3(.42,.34,.23),stacked*shelf);
+    // Items sit behind the display plane. Hairline labels break identical rectangles
+    // without substituting a floating picture for a realtime window.
+    float grainAA=1.-smoothstep(.055,.20,max(fwidth(bay.x),fwidth(bay.y)));
+    float spine=1.-smoothstep(.008,.025+fwidth(f.x),abs(f.x-.22));
+    float label=(1.-smoothstep(.05,.095,abs(f.y-.29)))*step(.42,stock);
+    inside=mix(inside,vec3(.64,.59,.48),stacked*item*label*grainAA*.41);
+    inside*=1.-.19*spine*item*grainAA;
+    inside*=.66+.34*smoothstep(.03,.30,f.y);
+    float paper=texture(uFigureMicrotexture,g/vec2(.35,.68)).b-.5;
+    float bookLines=1.-smoothstep(.024,.07+fwidth(f.x),abs(f.x-.12));
+    inside+=(vec3(.10,.09,.07)*paper+vec3(.08,.065,.044)*label)*item*grainAA;
+    inside*=1.-.33*bookLines*item*grainAA;
+    float ceiling=(1.-smoothstep(.018,.070,abs(g.y-2.95-.13*sin(g.x*.81))))*
+         smoothstep(.16,.27,fract(g.x*.27))*(1.-smoothstep(.76,.85,fract(g.x*.27)));
+    inside+=vec3(.31,.26,.17)*ceiling;
+    float fr=.17+.66*pow(1.0-max(dot(n,V),0.0),3.0);
+    base=mix(inside,facadePane(R,vPos.y,.5),fr);
+    emit=.62; spec=.65; shin=95.0;
   } else if(m == 13){                                       // brick pavers
-    vec2 b = vPos.xz * vec2(5.0, 10.0);
-    b.x += mod(floor(b.y), 2.0) * 0.5;
-    vec2 bf = fract(b);
-    vec2 fwb = fwidth(b);
-    float aa = 1.0 - smoothstep(0.15, 0.45, max(fwb.x, fwb.y));
-    base *= mix(0.95, 0.8 + 0.3*hash12(floor(b)), aa);
-    if(bf.x < 0.06 || bf.y < 0.1) base = mix(base, vec3(0.45,0.42,0.38), 0.7*aa);
-    base = mix(base, vec3(0.45,0.42,0.38), 0.12*(1.0-aa));
+    vec2 b = vPos.xz / vec2(0.30, 0.15);
+    b.x += mod(floor(b.y), 2.0)*0.5;
+    vec2 bf = fract(b), fw = max(fwidth(b), vec2(0.001));
+    vec2 edge = min(bf,1.0-bf);
+    vec2 inset = smoothstep(vec2(0.014,0.023)-fw*0.5, vec2(0.014,0.023)+fw*0.5, edge);
+    float nearDetail = 1.0-smoothstep(0.35,1.0,max(fw.x,fw.y));
+    float kiln = (hash12(floor(b))-0.5) * nearDetail;
+    base *= vec3(1.05,1.0,0.94) + kiln*vec3(0.15,0.14,0.10);
+    float weather=vnoise(vPos.xz*.38);
+    base *= .93+.12*weather;
+    base += vec3((vnoise(vPos.xz*22.)-.5)*.09*nearDetail);
+    base = mix(base,vec3(.44,.40,.366),.09+.14*weather);
+    // Warm uneven kiln-fired clay, and physically fine grey mineral joints.
+    float joint=1.-inset.x*inset.y;
+    float faceGrain=texture(uReviewFields,vPos.xz/.62).b-.5;
+    float chips=texture(uReviewFields,vPos.xz/.27+.19).b-.5;
+    float kilnSeed=hash12(floor(b)+41.);
+    vec3 fired=mix(vec3(.49,.302,.227),vec3(.60,.391,.296),kilnSeed);
+    fired*=.91+.17*weather;
+    fired+=vec3(faceGrain*.89+chips*.31);
+    base=mix(base,fired,.76);
+    vec3 mortar=vec3(.45,.402,.349)+vec3(chips*.38);
+    base=mix(base,mortar,joint*.85*nearDetail);
+    float edgeChip=smoothstep(.12,.25,abs(faceGrain))*nearDetail;
+    base*=1.-.105*edgeChip;
+    bump=faceGrain+.35*chips-.10*joint;bumpAmt=.0045;
+    // Font-water darkens joints around the basin, not the entire plaza or street.
+    float basin=length(vPos.xz-vec2(28.,-34.5));
+    float sprayWet=(1.-smoothstep(4.4,6.8,basin))*(.50+.32*weather);
+    float course=(vnoise(vPos.xz*vec2(.19,.62))-.5);
+    base=base*(1.-.24*sprayWet)+vec3(.071,.047,.03)*course;
+    base=mix(base,base*vec3(.91,.97,.99),sprayWet);
+    spec=.045+.17*sprayWet;shin=16.+26.*sprayWet;
   } else if(m == 14){                                       // striped awning
-    float s = step(0.5, fract(fuv.x / 0.45));
-    base = mix(base, vec3(0.92,0.9,0.86), s);
+    // Printed canvas, not alternating polished slabs. Match stripes to the longitudinal axis.
+    float axis=abs(n.x)>.65?vPos.z:(abs(n.z)>.65?vPos.x:fuv.x);
+    float phase=axis/.45,dx=max(fwidth(phase),.001),f=fract(phase);
+    float band=smoothstep(.48-dx,.52+dx,f)*(1.-smoothstep(.98-dx,1.+dx,f));
+    base=mix(base,vec3(.74,.705,.62),band*.79);
+    float grain=(vnoise(fuv*47.)-.5)*(1.-smoothstep(.16,1.,max(fwidth(fuv.x),fwidth(fuv.y))*47.));
+    base*=.88+.09*vnoise(fuv*.8)+.065*grain;
     wrap = 0.3;
   } else if(m == 15){ wrap = 0.35; spec = 0.08; }
-  else if(m == 16){ base *= 0.9 + 0.15*fbm(vPos.xz*1.5); }
-  else if(m == 17){ base *= 0.85 + 0.25*fbm(fuv*1.7) ; base *= 0.95 + 0.08*vnoise(fuv*14.0); }
-  else if(m == 18){ float gn = vnoise(fuv*14.0 + vPos.y*9.0); base *= 0.9 + 0.14*mix(gn, 0.5, smoothstep(0.1, 0.4, fwidth(fuv.x*14.0))); spec = 0.25; shin = 50.0; }
-  else if(m == 19){ base *= 0.9 + 0.12*vnoise(fuv*25.0); wrap = 0.25; }
+  else if(m == 16){ // pigmented outdoor acrylic over coarse asphalt
+    vec2 p=vPos.xz;
+    float footprint=max(fwidth(p.x),fwidth(p.y));
+    float aggregate=(vnoise(p*26.)-.5)*(1.-smoothstep(.2,1.1,footprint*26.));
+    float chalk=vnoise(p*.49), mottling=vnoise(p*3.1);
+    bool red=base.r>base.g;
+    vec3 surface=red?vec3(.69,.475,.411):vec3(.405,.525,.428);
+    // Faded aggregate and pale weathered areas remain visible at court-camera scale.
+    float fadedPatch=vnoise(p*vec2(.52,.77)),fineStone=texture(uReviewFields,p/.56).a-.5;
+    float mineral=texture(uSurfaceGrain,p/.79).r-.5;
+    float worn=smoothstep(.43,.75,fadedPatch*.66+mottling*.34);
+    surface=mix(surface,red?vec3(.53,.395,.346):vec3(.34,.44,.37),worn*.40);
+    surface+=(chalk-.5)*vec3(.105,.085,.070)+(mottling-.5)*.064;
+    surface+=vec3(.39,.34,.29)*fineStone+vec3(.26,.22,.18)*mineral;
+    // Small diffuse mineral inclusions: texture filtering naturally merges them
+    // into the acrylic at range rather than using a hard pixel-frequency pattern.
+    float speck=(vnoise(p*12.7)-.5)*(1.-smoothstep(.25,1.3,footprint*12.7));
+    surface+=vec3(.21,.17,.13)*speck+aggregate*.084;
+    float fissure=abs(vnoise(p*.35)+.12*mottling-.57);
+    float seam=(1.-smoothstep(.0018,.0048+fwidth(fissure),fissure))*smoothstep(.44,.67,chalk);
+    surface*=1.-seam*.31;
+    float scuff=smoothstep(.48,.81,vnoise(p*.87)+.18*vnoise(p*4.3));
+    float repair=smoothstep(.47,.73,vnoise(p*.22)+.14*vnoise(p*1.6));
+    surface*=1.-.10*scuff+.075*repair;
+    bump=fineStone*.30+mineral*.15+speck*.22;bumpAmt=.002;spec=.025;shin=19.;
+    base=surface;
+  }
+  else if(m == 26){ // chalk-white traffic-grade acrylic marking, not glowing paint
+    vec2 p=vPos.xz;
+    float footprint=max(fwidth(p.x),fwidth(p.y));
+    float dust=texture(uReviewFields,p/.58).a-.5;
+    float abrasion=texture(uSurfaceGrain,p/.43).r-.5;
+    float mineral=(vnoise(p*23.)-.5)*(1.-smoothstep(.18,1.05,footprint*23.));
+    float scuff=vnoise(p*3.8)*.63+vnoise(p*.66)*.37;
+    // Most of the titanium-white chalk pigment survives. Only the rare
+    // abraded spots reveal dusty warm red beneath, which avoids a gray strip.
+    float loss=smoothstep(.69,.93,scuff)*.41+.12*smoothstep(.073,.29,abs(abrasion));
+    vec3 pigment=vec3(.984,.955,.894)+vec3(dust*.11+abrasion*.085+mineral*.12);
+    base=mix(pigment,vec3(.56,.407,.353),loss);
+    base=clamp(base,vec3(0.),vec3(.994));spec=.014;shin=15.;
+    // Optical chalk microstructure changes diffuse response only; it is
+    // non-emissive and continues to receive normal mapped shadows.
+    bump=abrasion*.21+mineral*.32;bumpAmt=.0012;wrap=.075;
+  }
+  else if(m == 24){                                        // exterior-grade plywood ramp skin
+    // Each exterior sheet has its own veneer grain, fasteners around
+    // the edge and darker water-worn joints. Filter specks at distance.
+    vec2 p=fuv, sheet=vec2(1.22,2.44), uv=p/sheet;
+    vec2 tile=floor(uv), f=fract(uv), edge=min(f,1.-f)*sheet;
+    float seed=hash12(tile), panel=min(edge.x,edge.y);
+    vec2 fw=max(fwidth(p),vec2(.0001));
+    float pixel=max(fw.x,fw.y);
+    float weather=vnoise(p*.91+seed*.4), knots=vnoise(vec2(p.x*3.7,p.y*.84)+seed*13.);
+    // Grain waves follow each veneer; they should not read as evenly spaced corrugations.
+    float fibers=vnoise(vec2(p.x*65.+knots*7.,p.y*4.5));
+    float photographic=texture(uSurfaceGrain,p/vec2(.65,1.15)).a-.5;
+    float ring=(fibers-.5)*.51 + photographic*2.7;
+    // Isolated knot centres with curved, nonperiodic bands.
+    vec2 kcell=floor(p/.58),kf=fract(p/.58)-.5;
+    float kseed=hash12(kcell+31.);
+    vec2 kc=kf-vec2((kseed-.5)*.65,(hash12(kcell+44.)-.5)*.45);
+    float rr=length(kc*vec2(1.7,.76));
+    float knot=step(.73,kseed)*(1.-smoothstep(.075,.17,rr));
+    ring-=knot*(.7+.3*sin(rr*120.));
+    float grain=ring*(1.-smoothstep(.012,.065,fw.x));
+    base=mix(base,vec3(.49,.445,.40),.28+.28*weather);
+    base=mix(base,vec3(.65,.50,.35),.62);
+    base*=.88+.20*seed+.15*(knots-.5)+.23*grain;
+    base+=vec3(photographic*.52);
+    bump=photographic;bumpAmt=.015;
+    base*=.72+.28*smoothstep(.002,.010+pixel*.6,panel);
+    // Shoe/wheel abrasion runs down the fall line rather than changing per frame.
+    float rub=smoothstep(.38,.75,vnoise(vec2(p.x*3.9,p.y*.37)));
+    base=mix(base,vec3(.47,.415,.35),rub*.24);
+    vec2 screw=vec2(min(abs(edge.x-.027),abs(edge.y-.027)),
+                    abs(fract((edge.x<edge.y?p.y:p.x)*5.)-.5)*.2);
+    float head=(1.-smoothstep(.005,.010+pixel*.5,length(screw)))*
+               (1.-smoothstep(.009,.027,pixel));
+    base*=1.-head*.60;
+    spec=.06+.045*rub; shin=31.;
+  }
+  else if(m == 42){ // weathered poured concrete in the city construction yard, not the skate ledge
+    vec2 p=vPos.xz, cell=floor((p-vec2(30.,12.45))/vec2(4.5,5.6));
+    vec2 coord=(p-vec2(30.,12.45))/vec2(4.5,5.6),f=fract(coord);
+    vec2 ed=min(f,1.-f)*vec2(4.5,5.6);
+    float foot=max(.006,max(fwidth(p.x),fwidth(p.y))*.6);
+    float grain=texture(uReviewFields,p/.48).g-.5;
+    float aggregate=texture(uReviewFields,p/.23+.37).g-.5;
+    float broad=vnoise(p*.29);
+    float brushed=vnoise(p*vec2(.55,3.8));
+    float seam=1.-smoothstep(.007-foot,.016+foot,min(ed.x,ed.y));
+    float lip=(1.-smoothstep(.026,.05+foot,min(ed.x,ed.y)))*(1.-seam);
+    float stain=smoothstep(.57,.84,vnoise(p*.48)+.17*vnoise(p*2.7));
+    vec2 grains=p*33.;
+    float pix=max(fwidth(grains.x),fwidth(grains.y));
+    float speck=(vnoise(grains*1.44)-.5)*(1.-smoothstep(.31,1.9,pix*1.44));
+    float fine=(vnoise(p*23.)-.5)*(1.-smoothstep(.35,1.9,pix*.7));
+    vec3 surface=vec3(.625,.596,.568)+vec3(.19*grain+.12*aggregate + .18*speck+.14*fine);
+    surface*=.89+.14*hash12(cell+17.)+.125*(broad-.5)+.060*(brushed-.5);
+    surface*=1.-.14*stain-.34*seam;
+    surface+=vec3(.032,.025,.016)*lip;
+    // Occasional fine dry fissures different from the regular expansion grid.
+    float fissure=abs(vnoise(p*.22)+.12*vnoise(p*2.5)-.57);
+    float crack=(1.-smoothstep(.001,.006+fwidth(fissure),fissure))*smoothstep(.47,.67,broad);
+    base=surface*(1.-.09*crack);
+    bump=fine+.15*grain;bumpAmt=.001;spec=.038;shin=25.;
+  }
+  else if(m == 17){ // Board-riding concrete: chalk, pores and troweled patches, no marble clouds.
+    float broad=vnoise(fuv*.88),bed=vnoise(fuv*7.7),g=vnoise(fuv*55.);
+    float aa=1.-smoothstep(.17,1.05,max(fwidth(fuv.x),fwidth(fuv.y))*55.);
+    base*=.88+.09*broad+.047*bed;
+    if(n.y>.72 && vPos.x>30. && vPos.x<70. && vPos.z>12.4 && vPos.z<46.){
+      // Large poured bays remain discernible from the chase camera across the open yard.
+      vec2 uv=(vPos.xz-vec2(30.,12.45))/vec2(4.5,5.6),cell=floor(uv);
+      vec2 ed=min(fract(uv),1.-fract(uv))*vec2(4.5,5.6);
+      float foot=max(.006,max(fwidth(vPos.x),fwidth(vPos.z))*.60);
+      float seam=1.-smoothstep(.009-foot,.02+foot,min(ed.x,ed.y));
+      float brush=vnoise(vPos.xz*vec2(.73,3.9));
+      base*=.91+.105*hash12(cell+17.)+.072*(brush-.5)-.28*seam;
+    }
+    base+=vec3((g-.5)*.10*aa);
+    base*=1.-.11*smoothstep(.67,.84,g)*aa;
+    float photo=texture(uSurfaceGrain,fuv/.68).b-.5;
+    vec3 neutral=vec3(.51,.467,.423);
+    base=mix(base,neutral,.74)+vec3(photo*1.48+(broad-.5)*.045);
+    // Cast formwork retains localized dark pores on its side.
+    base*=1.-(1.-smoothstep(.16,.42,n.y))*.12;
+    bump=photo;bumpAmt=.028;
+    spec=.03+.032*bed;shin=24.;
+  }
+  else if(m == 18){ // Cut granite: dark mica among pale crystals, not blurred plaster.
+    vec2 p=fuv;float fp=max(fwidth(p.x),fwidth(p.y));
+    float bed=vnoise(p*2.8),crystal=vnoise(p*80.3);
+    float aa=1.-smoothstep(.20,1.05,fp*80.3);
+    float mica=smoothstep(.57,.84,crystal)*aa;
+    base=mix(base,vec3(.39,.385,.37),.19);
+    base*=.91+.105*bed-.25*mica+.065*(crystal-.5)*aa;
+    float grain=texture(uSurfaceGrain,p/.66).r-.5;
+    float split=texture(uSurfaceGrain,p/1.9).b-.5;
+    // Many fractured faces and a darker, vertical stone plinth.
+    base=mix(base,vec3(.385,.355,.318),.68)+vec3(grain*1.50+split*.43);
+    base*=mix(.77,1.,smoothstep(.1,.7,n.y));
+    float seam=abs(fract(p.x/1.22+.5)-.5);
+    if(!horiz)base*=1.-.30*(1.-smoothstep(.002,.006+fwidth(p.x),seam));
+    bump=grain;bumpAmt=.024;
+    spec=.14+.095*max(n.y,0.);shin=49.;
+  }
+  else if(m == 38){ // Rubbed stone and residual skate wax across the coping apron.
+    float photo=texture(uSurfaceGrain,vPos.xz/.52).b-.5;
+    float scuff=texture(uSurfaceGrain,vPos.xz/vec2(.19,.62)).r-.5;
+    base=base+vec3(photo*.74+scuff*.34);
+    bump=photo;bumpAmt=.011;spec=.23+.15*max(scuff,0.);shin=54.;
+  }
+  else if(m==29||m==32){
+    // Woven denim: UV rides each articulated ring, rather than washing over the world.
+    vec2 polar=vCol.rb*2.-1.;float angle=atan(polar.x,polar.y);
+    float t=vCol.g;vec2 p=vec2(angle*.65,t*.83);
+    float phase=vnoise(vec2(angle*1.15,t*8.6));float folds=.25+.75*smoothstep(.35,.8,phase);float w=sin(t*24.+3.6*phase+sin(angle*2.7)) * folds,ridge=sin(t*37.+angle*1.6+phase*2.)*folds;
+    float warp=vnoise(p*90.),weft=vnoise(vec2(p.x*112.+p.y*75.,p.y*130.));
+    float pixel=max(fwidth(p.x),fwidth(p.y));
+    float fine=(1.-smoothstep(.007,.027,pixel));
+    float crease=pow(max(0.,w),2.);
+    float clothNoise=vnoise(p*7.5);
+    float seam=1.-smoothstep(.016,.038,abs(abs(angle)-1.57));
+    float stitch=step(.49,fract(t*52.));
+    float hem=(1.-smoothstep(.021,.040,1.-t));
+    vec3 indigo=mix(vec3(.055,.078,.115),vec3(.21,.246,.30),.28+.28*clothNoise+.17*w-.12*ridge);
+    base=indigo*(.81+.50*crease)+vec3((warp+weft-1.)*.095)*fine;
+    base=mix(base,vec3(.33,.255,.16),max(seam*stitch,hem*stitch)*.67);
+    base*=1.-.2*seam;
+    if(m==32){
+      // Pair of rear denim patch pockets and diagonal yoke stitching,
+      // readable only on the rear-facing fabric, with same mesh-local UV.
+      float rear=1.-smoothstep(-.40,-.05,polar.y);
+      vec2 uv=vec2(polar.x,t);
+      vec2 q=vec2(abs(uv.x)-.44,uv.y-.46);
+      float side=abs(q.x)-(.28-.06*max(0.,-.25-q.y));
+      float bottom=-q.y-.32+max(0.,abs(q.x)-.17)*.72;
+      float top=q.y-.21;
+      float pocket=max(max(side,bottom),top);
+      float lip=1.-smoothstep(.012,.035,abs(pocket));
+      float yoke=1.-smoothstep(.017,.041,abs(t-(.82-.14*abs(uv.x))));
+      float thread=step(.51,fract((uv.x+uv.y)*48.));
+      base*=1.-rear*.22*(1.-smoothstep(-.06,.02,pocket));
+      base=mix(base,vec3(.31,.24,.14),rear*max(lip,yoke)*(.25+.55*thread));
+      bump+=rear*lip*.35;
+    }
+    bump=crease*.8+ridge*.16+(warp-.5)*fine*.11;bumpAmt=.007;
+    spec=.023;shin=17.;wrap=.13;
+  }
+  else if(m==30){
+    vec2 polar=vCol.rb*2.-1.;float th=atan(polar.x,polar.y),t=vCol.g;vec2 p=vec2(th*.3,t*.62);
+    float warp=vnoise(p*170.),knit=vnoise(vec2(p.x*145.+p.y*60.,p.y*180.));
+    float pixel=max(fwidth(p.x),fwidth(p.y));float fine=1.-smoothstep(.005,.024,pixel);
+    float wrinkles=vnoise(vec2(th*2.7+t*3.1,t*12.3));
+    float pull=vnoise(vec2(th*1.6+t*7.9,t*8.3));
+    float crease=pow(max(0.,sin(t*26.+th*2.7+4.*pull)),3.)*smoothstep(.25,.7,1.-t);
+    vec3 dye=mix(vec3(.32,.048,.042),vec3(.69,.17,.146),.40+.40*wrinkles);
+    base=dye*(.87+.28*pull-.17*crease)+vec3((knit+warp-1.)*.079)*fine;
+    float hem=(1.-smoothstep(.021,.055,t))*(.5+.5*step(.5,fract(th*39.)));
+    base=mix(base,vec3(.31,.065,.06),hem*.65);
+    bump=wrinkles*.25+crease*.68+(knit-.5)*fine*.065;bumpAmt=.006;
+    spec=.020;shin=13.;wrap=.16;
+  }
+  else if(m==31){
+    // Worn off-white uppers: accumulated dust around toes and heel, stitching
+    // and a different roughness for the rubber welt.
+    vec2 p=vCol.rg;float rubber=1.-smoothstep(.17,.61,vCol.b);
+    float dirt=vnoise(p*15.)*.65+.35*vnoise(p*48.);
+    float edge=pow(abs(p.y-.5)*2.,3.);
+    float toes=smoothstep(.57,.98,p.x),heel=1.-smoothstep(.02,.23,p.x);
+    float wear=smoothstep(.23,.71,dirt+.30*edge+.15*toes+.09*heel);
+    float fp=max(fwidth(p.x),fwidth(p.y));
+    float tooth=(vnoise(p*183.)-.5)*(1.-smoothstep(.008,.025,fp));
+    vec3 canvas=mix(vec3(.85,.823,.78),vec3(.63,.59,.53),wear*.42);
+    vec3 outsole=mix(vec3(.77,.74,.68),vec3(.43,.39,.33),wear*.5);
+    float piping=1.-smoothstep(.012,.030,abs(abs(p.y-.5)-(.30+.04*sin(p.x*8.))));
+    float stitch=piping*(.26+.74*step(.4,fract(p.x*39.)));
+    base=mix(canvas,outsole,rubber)+vec3(tooth*.07);
+    base=mix(base,vec3(.30,.28,.245),stitch*.70*(1.-rubber));
+    bump=dirt*.21+tooth*.12;bumpAmt=.0009;
+    spec=mix(.035,.06,rubber);shin=17.;
+  }
+  else if(m==39){
+    // Worn stone entrance pier and low skirting with mineral grain from
+    // a separately cropped original concept photograph.
+    float micro=texture(uFigureMicrotexture,fuv/vec2(.65,1.15)).b-.5;
+    float broad=vnoise(vec2(fuv.x*1.7,fuv.y*.75)),runoff=vnoise(vec2(fuv.x*11.,fuv.y*.42));
+    float low=1.-smoothstep(.15,.83,vPos.y);
+    base=mix(base,vec3(.67,.61,.53),.19+.13*broad);
+    base*=.85+.22*broad+.15*runoff-.18*low;
+    base+=vec3(.42,.37,.31)*micro;
+    float chip=smoothstep(.22,.40,micro)*low;
+    base+=vec3(.18,.15,.10)*chip;
+    bump=micro*.25;bumpAmt=.003;spec=.04;shin=25.;
+  }
+  else if(m == 19){ // Cloth is matte; moving bones must not swim through a world-space noise texture.
+    float nap=pow(1.-clamp(dot(n,V),0.,1.),3.);
+    base=base*.96+vec3(.039,.032,.028)*nap;
+    spec=.018;shin=13.;wrap=.21;
+  }
+  else if(m==40 || m==41){
+    vec3 ray=reflect(-V,n);float elevation=clamp(ray.y*.5+.5,0.,1.);
+    float az=atan(ray.x,ray.z);
+    // A continuous neighbouring block and its window courses cross curved paint and glass.
+    float field=sin(az*12.+.31)+.23*sin(az*23.);
+    float roof=.18+.115*field;float sky=smoothstep(roof-.018,roof+.025,ray.y);
+    float mull=step(.16,fract(az*11.))*step(.20,fract(ray.y*29.));
+    vec3 block=mix(vec3(.105,.103,.10),vec3(.25,.25,.24),mull);
+    vec3 env=mix(block,mix(vec3(.70,.77,.84),vec3(.35,.52,.73),elevation),sky);
+    if(m==41){float fres=.28+.64*pow(1.-clamp(dot(n,V),0.,1.),2.);
+      float lon=vCol.r+vCol.b*.36, height=vCol.g;
+      float bay=fract(lon*4.8+.41*height+.18);
+      float darkReveal=smoothstep(.04,.12,bay)*(1.-smoothstep(.76,.87,bay));
+      vec3 across=mix(vec3(.07,.088,.088),vec3(.24,.275,.26),darkReveal);
+      float horizon=smoothstep(.52,.92,height+.12*sin(lon*20.));
+      across=mix(across,vec3(.49,.57,.64),.36*horizon);
+      base=mix(across,env,.33*fres);spec=.81;shin=108.;emit=.72;}
+    else{float fres=pow(1.-clamp(dot(n,V),0.,1.),2.);
+      base=mix(base,env,.10+.29*fres)+vec3(.04,.033,.019)*max(n.y,0.);
+      base=mix(base,vCol,.70);
+      spec=.72;shin=78.;wrap=.24;emit=.39;}
+  }
   else if(m == 20){ spec = 0.7; shin = 80.0; refl = 0.25; }
+  else if(m == 28){
+    // Weathered limestone: the wet lower band belongs to the stone, not to
+    // a decal floating over the pool. Fade its tiny pores with distance.
+    vec2 p=fuv; float footprint=max(fwidth(p.x),fwidth(p.y));
+    float bed=vnoise(vec2((p.x+p.y*.23)*1.7,vPos.y*12.));
+    float pores=(vnoise(p*44.)-.5)*(1.-smoothstep(.007,.03,footprint));
+    float wet=1.-smoothstep(.30,.81,vPos.y+.045*bed);
+    base=mix(base,base*vec3(.69,.73,.71),wet)*(.88+.16*bed+.10*pores);
+    spec=.08+.27*wet;shin=35.+40.*wet;
+  }
+  else if(m == 27){
+    // Board-space UV in the color bytes keeps grip grain attached in flips.
+    vec2 p=vCol.rg*vec2(.21,.90);
+    float gr=vnoise(p*350.), pixel=max(fwidth(p.x),fwidth(p.y));
+    float speck=(gr-.50)*(1.-smoothstep(.002,.006,pixel));
+    // Foot placement polishes separate left/right standing zones; perimeter remains coarse.
+    vec2 front=(p-vec2(.105,.69))/vec2(.089,.12),rear=(p-vec2(.105,.22))/vec2(.093,.14);
+    float footWear=exp(-dot(front,front))+exp(-dot(rear,rear));
+    base=vec3(.127,.131,.126)+vec3(.070,.064,.053)*footWear+vec3(speck*(.37-.11*footWear));
+    spec=.055;shin=20.;
+  }
   else if(m == 22){ base *= 0.75 + 0.35*fbm(vPos.xz*0.8); }
 
   if(bumpAmt > 0.0) n = detailNormal(n, bump, bumpAmt);
@@ -769,23 +1451,96 @@ void main(){
   float ndl = dot(n, uSunDir);
   float diff = max((ndl + wrap) / (1.0 + wrap), 0.0);
   float shRaw = ndl > -0.2 ? shadowAt(n) : 0.0;
-  float sh = smoothstep(0.12, 0.90, shRaw);
+  // Keep the thin penumbra; avoid flattening broad GPU filter values into dark bands.
+  float sh=mix(shRaw,smoothstep(.075,.935,shRaw),.60);
 
-  vec3 hemi = mix(uGroundCol, uSkyTop*0.88 + uSkyHorizon*0.18, n.y*0.5 + 0.5);
-  float ao = horiz ? 1.0 : mix(0.72, 1.0, smoothstep(0.0, 1.45, vPos.y + 0.08));
+  // Irradiance comes from the entire sky dome, not its darkest blue zenith.
+  // Bright pavement and facing masonry also return warm light to vertical faces.
+  vec3 openSky=mix(uSkyHorizon,uSkyTop,.33);
+  float skyView=.5+.5*n.y;
+  vec3 hemi=mix(uGroundCol*vec3(1.16,1.045,.94),openSky,skyView);
+  // Upward ground return makes shaded vertical forms legible without a camera-facing rim light.
+  float upright=(1.-abs(n.y))*max(0.,1.-vPos.y*.13);
+  hemi+=vec3(.026,.017,.011)*upright;
+  float ao=1.;
+  float wallFootAO=0.;
+  // Sample the lower adjacent support plane outside each visible vertical face.
+  // This grounds curbs, benches and the base of buildings at their actual elevation,
+  // instead of tinting every face below an arbitrary world height.
+  if(abs(n.y)<.64 && vPos.y<4.){
+    vec2 side=normalize(n.xz)*.20;
+    vec2 outside=(vPos.xz+side+96.)/192.;
+    if(all(greaterThan(outside,vec2(0.))) && all(lessThan(outside,vec2(1.)))){
+      float a=texture(uGroundAO,outside).g*4.;
+      float b=texture(uGroundAO,outside+side/192.).g*4.;
+      float rise=vPos.y-min(a,b);
+      if(rise>-.035){
+        float band=1.-smoothstep(.015,.39,rise);
+        wallFootAO=band*(1.-smoothstep(.12,.64,abs(n.y)));
+        ao*=1.-wallFootAO*.76;
+      }
+    }
+  }
+  // Project the actual animated board and its four wheels onto nearby receivers.
+  // The footprint vanishes with vertical separation during tricks; it is not a
+  // dark blob attached to a simulated actor center or a fixed-height decal.
+  float boardContactAO=0.;
+  vec2 groundDelta=vPos.xz-uRideContact.xz;
+  float clearance=uRideContact.y-vPos.y;
+  if(n.y>.48 && clearance>.034 && clearance<.65 && dot(groundDelta,groundDelta)<.65){
+    vec2 axis=normalize(uRideDir.xz+vec2(.0001));
+    vec2 d=vec2(dot(groundDelta,vec2(axis.y,-axis.x)),dot(groundDelta,axis));
+    vec2 oval=d/vec2(.17+clearance*.44,.46+clearance*.23);
+    float proximity=1.-smoothstep(.085,.45,clearance);
+    boardContactAO=.82*proximity*(1.-smoothstep(.35,1.15,dot(oval,oval)));
+    for(int k=0;k<4;k++){
+        vec3 dw=uRideWheel[k]-vPos;
+        float gap=dw.y-.028;
+        if(gap>-.015&&gap<.25){
+          vec2 offset=dw.xz;
+          vec2 q=vec2(dot(offset,vec2(axis.y,-axis.x)),dot(offset,axis))/vec2(.078+gap*.24,.061+gap*.34);
+          float wheel=1.-smoothstep(.04,1.28,dot(q,q));
+          boardContactAO=max(boardContactAO,.98*wheel*(1.-smoothstep(.004,.19,gap)));
+        }
+    }
+    ao*=1.-.88*boardContactAO;
+  }
+  float groundContactAO=0.;
+  vec2 groundUV=(vPos.xz+96.)/192.;
+  if(n.y>.48 && vPos.y<4. && all(greaterThan(groundUV,vec2(0.))) && all(lessThan(groundUV,vec2(1.)))){
+    vec2 baked=texture(uGroundAO,groundUV).rg;
+    float support=baked.g*4.;
+    groundContactAO=baked.r*(1.-smoothstep(.055,.20,max(0.,vPos.y-support)));
+    ao*=1.-groundContactAO*.81;
+  }
   float sideBounce = (1.0 - abs(n.y)) * 0.06;
 
   // Shadows still affect bounce lighting, but keep enough indirect light to preserve detail.
-  float indirectVis = mix(0.74, 1.0, sh);
-  vec3 indirect = hemi * (0.58 + sideBounce) * ao * indirectVis;
-  vec3 col = base * (indirect + uSunCol * diff * sh * 1.02);
+  // Authored swatches are display colors: apply irradiance in approximate
+  // linear light, not directly to sRGB bytes. Open shade still sees the sky.
+  // Open-sky diffuse irradiance and directional sun are independent.
+  // Shaded surfaces retain cool skylight, but no direct sunlight.
+  float indirectVis=mix(mix(.67,.33,max(n.y,0.)),1.,sh);
+  hemi*=mix(vec3(.85,.96,1.10),vec3(1.),sh);
+  vec3 indirect = hemi * (0.80 + sideBounce) * ao * indirectVis;
+  if(m==26){
+    // Neutral broad scattering for white mineral binder, with physically
+    // retained AO and shadow falloff. The stencilled lane never glows.
+    float ambientLight=dot(indirect,vec3(.299,.587,.114));
+    indirect=mix(indirect,vec3(ambientLight)*vec3(1.05,1.02,.94),.69);
+    indirect*=1.+.32*(1.-sh);
+  }
 
+  vec3 col = base * sqrt(max(indirect + uSunCol * diff * sh * (1.-.26*groundContactAO-.25*wallFootAO-.40*boardContactAO), vec3(0.0)));
+
+  if(sh>0. && ndl>0. && spec>0.){
   vec3 H = normalize(uSunDir + V);
   float noH = max(dot(n, H), 0.0);
   float voH = max(dot(V, H), 0.0);
   float fres = 0.04 + 0.96*pow(1.0 - voH, 5.0);
   float specNorm = 0.22 + shin*0.009;
   col += uSunCol * spec * pow(noH, shin) * specNorm * (0.25 + 0.45*fres) * sh * max(ndl, 0.0);
+  }
 
   float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0);
   col += base * uSkyHorizon * rim * 0.018;
@@ -796,7 +1551,7 @@ void main(){
   }
   col = mix(col, base, emit);
   col = applyFog(col, vPos);
-  fragColor = vec4(grade(col), 1.0);
+  fragColor = vec4(grade(col), surfaceAlpha);
 }
 )";
 
@@ -806,26 +1561,33 @@ precision highp int;
 precision highp sampler2D;
 precision highp sampler2DShadow;
 layout(location=0) in vec3 aPos;
+layout(location=2) in vec3 aCol;
 layout(location=3) in float aMat;
 uniform mat4 uLightVP;
-out vec3 vPos; flat out int vMat;
-void main(){ vPos = aPos; vMat = int(aMat+0.5); gl_Position = uLightVP * vec4(aPos,1.0); }
+out vec3 vPos; out vec3 vLeafCard; flat out int vMat;
+void main(){ vPos = aPos; vLeafCard=aCol;vMat = int(aMat+0.5); gl_Position = uLightVP * vec4(aPos,1.0); }
 )";
 static const char* SHADOW_FS = R"(#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
 precision highp sampler2DShadow;
-in vec3 vPos; flat in int vMat;
+in vec3 vPos; in vec3 vLeafCard; flat in int vMat;
 void main(){
+  if(vMat==10 && canopyLeafField(vLeafCard.rg*2.-1.,vLeafCard.b)<.025)discard;
   if(vMat == 11){            // chain-link casts a diamond shadow
-    vec2 q = vec2(vPos.x + vPos.z, vPos.y) * 14.0;
+    vec2 q = vec2(vPos.x + vPos.z, vPos.y) * 7.0;
     vec2 r = vec2(q.x + q.y, q.x - q.y);
     vec2 f = abs(fract(r) - 0.5);
-    if(min(f.x, f.y) > 0.09) discard;
+    if(min(f.x, f.y) > 0.036) discard;
   }
   if(vMat == 7 && vPos.y > 30.0) discard;   // skyline lights
 }
+)";
+
+static const char* SHADOW_OPAQUE_FS=R"(#version 300 es
+precision highp float;
+void main(){}
 )";
 
 static const char* SKY_VS = R"(#version 300 es
@@ -843,10 +1605,24 @@ void main(){
   vec3 d = normalize(b.xyz/b.w - a.xyz/a.w);
   vec3 c = skyColor(d);
   if(d.y > 0.0){                                     // drifting clouds
-    vec2 uv = d.xz / (d.y + 0.08) * 1.6 + vec2(uTime*0.012, uTime*0.004);
-    float cl = smoothstep(0.5, 0.85, fbm(uv*0.8) + 0.15*fbm(uv*3.0));
-    vec3 cc = mix(vec3(1.0,0.93,0.85), uSunCol, 0.3) * (0.85 + 0.15*d.y);
-    c = mix(c, cc, cl * smoothstep(0.0, 0.25, d.y) * 0.7);
+    // Cloud density comes from genuine sky-only swatches. Sample a world-space cloud
+    // ceiling rather than screen UVs; it stays put through every camera angle.
+    float az=atan(d.x,d.z)*.15915494,alt=asin(clamp(d.y,0.,1.))*.63661977;
+    // Exchange axes so the long filaments streak along the horizon instead of straight upwards.
+    // Each octave makes a whole number of turns around the sky dome. The
+    // derivatives also use the unsplit direction, never the branch cut of atan.
+    vec3 gx=dFdx(d),gy=dFdy(d);float da=.159154943/max(.0001,d.x*d.x+d.z*d.z);
+    vec2 gradAz=vec2(d.z*gx.x-d.x*gx.z,d.z*gy.x-d.x*gy.z)*da;
+    float phase=alt*3.48+.070*sin(az*6.2831853);vec2 gPhase=vec2(dFdx(phase),dFdy(phase));
+    vec2 uv=vec2(phase,az*5.+uTime*.000032);
+    vec2 gu=vec2(gPhase.x,gradAz.x*5.),gv=vec2(gPhase.y,gradAz.y*5.);
+    float a=textureGrad(uReviewFields,uv,gu,gv).r-.5;
+    vec2 ub=vec2(phase*2.7+.11,az*14.+.29+uTime*.000083);
+    float b=textureGrad(uReviewFields,ub,vec2(gPhase.x*2.7,gradAz.x*14.),vec2(gPhase.y*2.7,gradAz.y*14.)).r-.5;
+    vec2 uf=vec2(phase*7.9+.39,az*40.+.13+uTime*.00026);
+    float fine=textureGrad(uReviewFields,uf,vec2(gPhase.x*7.9,gradAz.x*40.),vec2(gPhase.y*7.9,gradAz.y*40.)).r-.5;
+    float cloud=clamp(.31+a*.64+b*.43+fine*.25,.015,.83);
+    c=mix(c*vec3(.987,1.,1.040),vec3(.96,.973,.997), cloud*(.53+.47*smoothstep(0.,.2,d.y)));
   }
   fragColor = vec4(grade(c), 1.0);
 }
@@ -863,18 +1639,23 @@ layout(location=1) in vec3 aNrm;
 layout(location=2) in vec3 aCol;
 layout(location=3) in float aMat;
 uniform mat4 uVP; uniform float uTime; uniform mat4 uLightVP;
-out vec3 vPos; out vec3 vCol; flat out int vKind; out vec4 vLight;
+out vec3 vPos; out vec3 vCol; out vec3 vFlowN; flat out int vKind; out vec4 vLight;
 void main(){
   vec3 p = aPos; vKind = int(aMat+0.5);
   if(vKind == 0){
     p.y += 0.12*sin(p.x*0.35 + uTime*1.3) + 0.08*sin(p.z*0.5 - uTime*1.7 + p.x*0.2);
+  }
+  vFlowN = aNrm;
+  if(vKind==3 || vKind==4){
+    float amp=aCol.r*.021;
+    p.xz+=amp*vec2(sin(p.y*8.-uTime*7.+aCol.g*3.),cos(p.y*11.-uTime*9.));
   }
   vPos = p; vCol = aCol; vLight = uLightVP * vec4(p,1.0);
   gl_Position = uVP * vec4(p, 1.0);
 }
 )";
 static const char* WATER_FS_MAIN = R"(
-in vec3 vPos; in vec3 vCol; flat in int vKind; in vec4 vLight;
+in vec3 vPos; in vec3 vCol; in vec3 vFlowN; flat in int vKind; in vec4 vLight;
 uniform sampler2D uReflTex; uniform vec2 uViewport; uniform int uHasRefl; uniform vec2 uPoolCenter;
 out vec4 fragColor;
 vec2 waveGrad(vec2 p, float t, float k){
@@ -892,10 +1673,51 @@ void main(){
   float t = uTime;
   vec2 g;
   float alpha = 1.0;
+  if(vKind==3 || vKind==4 || vKind==6){
+    // A coherent stream is visible even on the first frame; the existing
+    // particle emitter adds the droplets and spray breaking away from it.
+    vec3 n=normalize(vFlowN);
+    float bands=.5+.5*sin(vPos.y*21.+(vKind==3?-8.:11.)*t+vCol.g*6.);
+    float bead=vnoise(vec2(vCol.g*89.,vPos.y*21.+t*(vKind==3?-9.:8.)));
+    n=normalize(n+vec3(.11*bands,.13*bands,.06));
+    vec3 V=normalize(uCamPos-vPos), R=reflect(-V,n);
+    float edge=pow(1.-abs(dot(V,n)),2.);
+    vec3 tint=mix(vec3(.33,.42,.45),skyColor(R),.42+.49*edge);
+    float glint=pow(max(0.,dot(n,normalize(V+uSunDir))),29.);
+    tint+=vec3(.94,.94,.87)*(glint+.29*smoothstep(.57,.84,bead));
+    // Water is translucent and filamentary, not overbright white plastic.
+    float fil=vnoise(vec2(vCol.g*27.,vPos.y*17.+t*(vKind==3?-8.1:9.2)));
+    float streak=smoothstep(.43,.64,fil);
+    tint=mix(tint,vec3(.83,.91,.94),vKind==3?.58+.26*streak:.32+.32*edge*streak);
+    float opacity=vKind==3?.60+.32*streak:.20+.30*edge+.35*streak;
+    if(vKind==6){
+      float a=atan(vPos.x-uPoolCenter.x,vPos.z-uPoolCenter.y);
+      float streaks=vnoise(vec2(a*57.,vPos.y*21.+t*9.));
+      float ribbon=smoothstep(.35,.76,streaks);
+      float edgeGlint=pow(1.-abs(dot(V,n)),2.);
+      tint=mix(vec3(.37,.52,.56),vec3(.88,.96,.96),.38+.48*ribbon);
+      opacity=(.08+.22*ribbon+.22*edgeGlint)*(.78+.22*sin(vPos.y*12.+t*5.+a*14.));
+    }
+    fragColor=vec4(grade(applyFog(tint,vPos)),opacity);
+    return;
+  }
   if(vKind == 0) g = waveGrad(vPos.xz, t, 0.9);
-  else if(vKind == 1){
+  else if(vKind == 1 || vKind == 5){
     vec2 d = vPos.xz - uPoolCenter; float r = length(d);
-    g = normalize(d + 1e-4) * cos(r*9.0 - t*6.0) * 0.18 + waveGrad(vPos.xz, t, 3.0)*0.25;
+    // Intersect the central wave train with the return from the rim.
+    vec2 radial=d/max(.01,r);
+    float decay=1./(1.+r*.85);
+    g=radial*(cos(r*12.-t*6.2)*.12*decay+cos((4.5-r)*8.-t*5.)*.025);
+    // Ripple origins coincide with the overflow apron rather than a single
+    // perfectly concentric bullseye. Short waves vanish past their pixel size.
+    float angle=atan(d.x,d.y),cell=floor(angle/.369599+.5);
+    float da=angle-cell*.369599; vec2 q=vec2(da*2.12,r-2.12);
+    float impact=length(q);vec2 tang=vec2(radial.y,-radial.x);
+    vec2 localN=(tang*q.x+radial*q.y)/max(.025,impact);
+    float resolved=1.-smoothstep(.009,.058,max(fwidth(d.x),fwidth(d.y)));
+    g+=localN*cos(impact*27.-t*6.)*.115/(1.+impact*4.5)*resolved;
+    g+=vec2(sin(d.y*13.+d.x*4.+t*1.7),sin(d.x*12.-d.y*3.-t*1.15))*.037*resolved;
+    if(vKind==5)g+=.10*radial*cos(r*24.-t*5.);
   } else {
     g = waveGrad(vPos.xz*2.0, t*0.3, 2.0) * 0.12;
     alpha = vCol.b;                                    // puddle edge fade
@@ -914,11 +1736,40 @@ void main(){
   vec3 deep = vKind == 0 ? vec3(0.05,0.12,0.13) : (vKind == 1 ? vec3(0.08,0.24,0.28) : vec3(0.08,0.08,0.08));
   vec3 lsh = vLight.xyz / vLight.w * 0.5 + 0.5;
   vec3 col = mix(deep * (0.5 + 0.5*max(uSunDir.y,0.0)), refl, clamp(fr + (vKind==2?0.35:0.1), 0.0, 1.0));
+  if(vKind==1 || vKind==5){
+    vec2 d=vPos.xz-uPoolCenter; float radius=length(d);
+    float rimShade=smoothstep(.03,.46,4.5-radius);
+    // Analytic reflections are local to the fountain: the central bowl and
+    // the east glass wall occlude the sky along the actual reflected ray.
+    if(vKind==1){
+      float tB=(1.34+.15-vPos.y)/max(.025,R.y);
+      float bowl=1.-smoothstep(1.72,1.93,length(d+R.xz*tB));
+      refl=mix(refl,vec3(.22,.23,.21),bowl);
+      if(R.x>.03){
+        vec3 hit=vPos+R*((58.-vPos.x)/R.x);
+        if(hit.z>-57. && hit.z< -12. && hit.y<96.){
+          vec2 uv=vec2(hit.z,hit.y)/vec2(2.5,3.8);
+          float panel=.79+.20*hash12(floor(uv));
+          float sill=smoothstep(.025,.095,min(fract(uv.x),fract(uv.y)));
+          refl=mix(refl,vec3(.30,.405,.48)*panel*mix(.82,1.,sill),.85*(1.-bowl));
+        }
+      }
+    }
+    vec2 tile=fract((d+g*.055)*1.5);
+    float joint=smoothstep(.012,.036,min(min(tile.x,1.-tile.x),min(tile.y,1.-tile.y)));
+    float lightnet=sin(d.x*19.+sin(d.y*10.+t*.6)*1.7+t*.62)+sin(d.y*15.-sin(d.x*12.-t*.7)*1.85);
+    float caustic=smoothstep(1.00,1.67,lightnet)*(1.-smoothstep(.014,.064,max(fwidth(d.x),fwidth(d.y))));
+    vec3 floorStone=vec3(.265,.36,.33)*(.93+.15*vnoise(d*2.)+.19*caustic)*mix(.93,1.,joint);
+    vec3 submerged=floorStone*(.60+.40*rimShade);
+    col=vKind==5?mix(vec3(.36,.39,.36),refl,.42+.45*fr):mix(submerged,refl,.12+.84*fr);
+    float aeration=(1.-smoothstep(.028,.19,abs(radius-2.12)))*smoothstep(.50,.75,vnoise(d*18.+t*.52));
+    col+=.13*vec3(.84,.91,.89)*aeration;
+  }
   vec3 H = normalize(uSunDir + V);
-  col += uSunCol * pow(max(dot(n, H), 0.0), 220.0) * 3.0;
+  col += uSunCol * pow(max(dot(n, H), 0.0), 220.0) * (vKind==1?.69:3.0);
   if(vKind == 0){ float foam = smoothstep(0.72, 0.9, fbm(vPos.xz*0.6 + vec2(t*0.2, 0.0))); col += vec3(0.5)*foam*0.25; }
   col = applyFog(col, vPos);
-  fragColor = vec4(grade(col), vKind == 0 ? 1.0 : (vKind == 1 ? 0.88 : alpha * (0.35 + 0.6*fr)));
+  fragColor = vec4(grade(col), vKind == 0 ? 1.0 : (vKind == 5 ? .66 : vKind == 1 ? .94 : alpha * (0.35 + 0.6*fr)));
 }
 )";
 
@@ -935,9 +1786,15 @@ void main(){ vUV = aUV; vCol = aCol; vPos = aPos; gl_Position = uVP * vec4(aPos,
 static const char* PART_FS_MAIN = R"(
 in vec2 vUV; in vec4 vCol; in vec3 vPos; out vec4 fragColor;
 void main(){
-  vec2 d = vUV*2.0-1.0; float r = dot(d,d);
+  bool vapor=vUV.x>1.5;
+  vec2 duv=vec2(vUV.x-(vapor?2.:0.),vUV.y);
+  vec2 d=duv*2.-1.;float r=dot(d,d);
   if(r > 1.0) discard;
-  float a = (1.0 - r);
+  float a=(1.-r);
+  if(vapor){
+    vec2 swirl=duv*2.6+vPos.xz*.61+vec2(uTime*.09,-uTime*.22);
+    float pockets=vnoise(swirl*2.3)+.33*vnoise(swirl*5.7);
+    a*=smoothstep(.14,.84,pockets)*(.55+.35*(1.-r));}
   float fogk = 1.0 - clamp(exp(-length(vPos-uCamPos)*uFogDensity), 0.0, 1.0);
   vec3 c = vCol.rgb * (1.0 - fogk*0.8);
   fragColor = vec4(c * a, vCol.a * a);
@@ -1254,6 +2111,7 @@ static World world;
 // ----------------------------------------------------------------------------
 static MeshBuilder SM;   // static opaque world
 static MeshBuilder WM;   // water surfaces
+static MeshBuilder FM;   // translucent analytic fence surfaces only
 
 enum EmitKind { EM_FOUNTAIN = 0, EM_HYDRANT, EM_STEAM, EM_POOLSPLASH };
 struct Emitter { V3 pos, dir; int kind; float rate; float acc = 0; };
@@ -1270,7 +2128,7 @@ static std::vector<Lamp> lamps;
 // palette
 static const Col C_ASPHALT = hexc(0x46464a), C_SIDEWALK = hexc(0xa9a59c), C_CURB = hexc(0x8f8b84);
 static const Col C_GRANITE = hexc(0x8d8a86), C_IRON = hexc(0x1e2220), C_STEEL = hexc(0x9aa0a6);
-static const Col C_WOOD = hexc(0x8a6a48), C_PLYWOOD = hexc(0xc49a62), C_YELLOW = hexc(0xf2c318), C_WHITE = hexc(0xeeeeea);
+static const Col C_WOOD = hexc(0x8a6a48), C_PLYWOOD = hexc(0x9e8266), C_YELLOW = hexc(0xf2c318), C_WHITE = hexc(0xeeeeea);
 static const float FACADE_EPS = 0.018f;    // decals / storefront layers in front of building walls
 
 static V3 rotLocal(float rot, float lx, float lz) {   // local (x,z) offset -> world offset
@@ -1340,12 +2198,44 @@ static void handrail(V3 a, V3 b, bool grind = true, Col col = C_IRON, float post
 }
 
 // Plywood kicker ramp rising towards fwdYaw(rot)
-static void kicker(float cx, float cz, float rot, float hx, float hz, float h, float y0 = 0.15f, Col col = C_PLYWOOD, uint8_t mat = MAT_WOOD, int surf = SURF_WOOD) {
+static void kicker(float cx, float cz, float rot, float hx, float hz, float h, float y0 = 0.15f, Col col = C_PLYWOOD, uint8_t mat = MAT_PLYWOOD, int surf = SURF_WOOD) {
     M4 F = frame(cx, y0, cz, rot);
     V3 p0 = xPoint(F, V3(-hx, 0, -hz)), p1 = xPoint(F, V3(hx, 0, -hz)), p2 = xPoint(F, V3(hx, h, hz)), p3 = xPoint(F, V3(-hx, h, hz));
     V3 b2 = xPoint(F, V3(hx, 0, hz)), b3 = xPoint(F, V3(-hx, 0, hz));
     V3 up = xDir(F, V3(0, 1, -h / (2 * hz)));
     SM.quadOut(p0, p1, p2, p3, up, col, mat);
+    if(mat==MAT_PLYWOOD){
+        // A thin galvanized transition is flush to the riding plane, not a second ramp.
+        float t=std::min(.12f/(2.f*hz),.14f);
+        V3 lift=xDir(F,V3(0,.006f,0));
+        V3 q0=lerp3(p0,p3,t),q1=lerp3(p1,p2,t);
+        SM.quadOut(p0+lift,p1+lift,q1+lift,q0+lift,up,hexc(0x858784),MAT_METAL);
+        // Visible fasteners and dark undercut at the entrance. Plate remains flush.
+        for(int q=0;q<9;q++){
+            float side=-hx+.045f+q*(2.f*hx-.09f)/8.f;
+            V3 pos=xPoint(F,V3(side,.009f+h*t*.51f,-hz+2.f*hz*t*.51f));
+            SM.cylinder(mTranslate(pos),.0095f,.0022f,7,hexc(0x555653),MAT_METAL);
+        }
+        SM.quadOut(p0+lift,p1+lift,p1+lift-xDir(F,V3(0,.009f,0)),p0+lift-xDir(F,V3(0,.009f,0)),xDir(F,V3(0,0,-1)),hexc(0x535550),MAT_METAL);
+        for(int side:{-1,1}){
+            V3 a=side<0?p0:p1,b=side<0?p3:p2;
+            V3 offset=xDir(F,V3(side*.003f,0,0));
+            V3 low=xDir(F,V3(0,-.013f,0));
+            // The sawn edge exposes alternating veneers, instead of an opaque triangular slab.
+            // These are visual layers under the deck plane; riding plane and collision stay exact.
+            V3 outward=xDir(F,V3(side*.004f,0,0));
+            for(int j=0;j<5;j++){
+                V3 lo=xDir(F,V3(0,-.004f*j,0)),hi=xDir(F,V3(0,-.004f*(j+1),0));
+                SM.quadOut(a+offset+outward+lo,b+offset+outward+lo,b+offset+outward+hi,a+offset+outward+hi,
+                    xDir(F,V3(side,0,0)),j%2?hexc(0x54422c):hexc(0xc3a17a),MAT_PLAIN);
+            }
+            // Actual screw heads along the deck's supported outside rim.
+            for(int q=1;q<=7;q++){
+                float u=float(q)/8.f;V3 p=lerp3(a,b,u)+xDir(F,V3(-side*.039f,.0095f,0));
+                SM.cylinder(mTranslate(p),.0105f,.002f,7,hexc(0x656560),MAT_METAL);
+            }
+        }
+    }
     triOut(SM, p1, b2, p2, xDir(F, V3(1, 0, 0)), shade(col, 0.8f), mat);
     triOut(SM, p0, b3, p3, xDir(F, V3(-1, 0, 0)), shade(col, 0.8f), mat);
     SM.quadOut(b3, b2, p2, p3, xDir(F, V3(0, 0, 1)), shade(col, 0.7f), mat);
@@ -1368,11 +2258,11 @@ static void quarterPipe(float cx, float cz, float rot, float hx, float R, float 
         float za = -W * 0.5f + xa, zb = -W * 0.5f + xb;
         V3 q[4] = {xPoint(F, V3(-hx, ya, za)), xPoint(F, V3(hx, ya, za)), xPoint(F, V3(hx, yb, zb)), xPoint(F, V3(-hx, yb, zb))};
         float xm = (xa + xb) * 0.5f, k = xm / std::sqrt(R * R - xm * xm);
-        SM.quadOut(q[0], q[1], q[2], q[3], xDir(F, V3(0, 1, -k)), col, MAT_WOOD);
+        SM.quadOut(q[0], q[1], q[2], q[3], xDir(F, V3(0, 1, -k)), col, MAT_PLYWOOD);
         for (int sgn = -1; sgn <= 1; sgn += 2) {
             V3 s0 = xPoint(F, V3(sgn * hx, 0, za)), s1 = xPoint(F, V3(sgn * hx, 0, zb));
             V3 t0 = xPoint(F, V3(sgn * hx, ya, za)), t1 = xPoint(F, V3(sgn * hx, yb, zb));
-            SM.quadOut(s0, s1, t1, t0, xDir(F, V3((float)sgn, 0, 0)), shade(col, 0.75f), MAT_WOOD);
+            SM.quadOut(s0, s1, t1, t0, xDir(F, V3((float)sgn, 0, 0)), shade(col, 0.75f), MAT_PLYWOOD);
         }
     }
     // back wall + deck
@@ -1421,23 +2311,112 @@ static void ledge(float cx, float cz, float rot, float hx, float hz, float y0, f
     for (int sgn = -1; sgn <= 1; sgn += 2) {
         V3 c = V3(cx, y0 + h, cz) + (xl ? az * (sgn * hz) : ax * (sgn * hx));
         V3 e = xl ? ax * hx : az * hz;
-        SM.limb(c - e, c + e, 0.035f, 0.035f, V3(0, 1, 0), hexc(0x6e6f70), MAT_METAL);
+        // Dark rubber/wax transfer lives on the riding face, in a thin uneven band.
+        if(mat==MAT_GRANITE||mat==MAT_CONCRETE){
+            V3 inward=(xl?az:ax)*(-sgn),lift(0,.003f,0);float lenEdge=std::max(hx,hz);
+            int pieces=std::max(3,(int)(lenEdge*3));
+            auto widthAt=[&](int k){return .045f+.046f*hashf(k,sgn+3,19);};
+            for(int k=0;k<pieces;k++){float t0=2.f*k/pieces-1,t1=2.f*(k+1)/pieces-1;
+                V3 a=c+e*t0+lift,b=c+e*t1+lift;
+                SM.quadOut(a,b,b+inward*widthAt(k+1),a+inward*widthAt(k),V3(0,1,0),shade(top,.79f+.065f*hashf(k,7,3)),mat);}
+        }
+        // Raised protector reads as a rounded chamfer, with a bright rubbed arris and
+        // narrow dark mounting flange. Preserve the original collision and centre of rail.
+        V3 outward=(xl?az:ax)*(float)sgn;
+        V3 A=c-e, B=c+e;
+        V3 a=A+outward*.018f+V3(0,-.042f,0),b=B+outward*.018f+V3(0,-.042f,0);
+        V3 topA=A+V3(0,.005f,0),topB=B+V3(0,.005f,0);
+        V3 bevelA=A+outward*.014f+V3(0,-.004f,0),bevelB=B+outward*.014f+V3(0,-.004f,0);
+        SM.quadOut(a,b,bevelB,bevelA,outward,hexc(0x53514b),MAT_METAL);
+        SM.quadOut(bevelA,bevelB,topB,topA,outward+V3(0,1,0),hexc(0x797d79),MAT_METAL);
+        SM.quadOut(topA,topB,topB-outward*.025f,topA-outward*.025f,V3(0,1,0),hexc(0x6d6c66),MAT_METAL);
+        // Scuffed irregular edge segments carry silver impact highlights at actual outer arris.
+        int segs=std::max(6,(int)(len(e)*11.f));
+        for(int j=0;j<segs;j++){
+            float w=hashf(j,sgn+3,11);if(w<.48f)continue;
+            float t0=(j+.13f)/segs,t1=(j+.43f+.37f*w)/segs;
+            V3 s0=lerp3(bevelA,bevelB,t0)+outward*.0015f+V3(0,.001f,0),s1=lerp3(bevelA,bevelB,t1)+outward*.0015f+V3(0,.001f,0);
+            SM.quadOut(s0,s1,s1+V3(0,.006f,0)-outward*.004f,s0+V3(0,.006f,0)-outward*.004f,outward+V3(0,1,0),hexc(0xb9b8ad),MAT_METAL);
+        }
+    }
+    // Wear and blackened wax on all four perimeter edges, matching the
+    // continuous rim in the photographic manual pad. Render-only inset strips.
+    if(mat==MAT_CONCRETE||mat==MAT_GRANITE){
+      for(int axis=0;axis<2;axis++)for(int sgn:{-1,1}){
+        V3 e=axis?az*hz:ax*hx, inward=axis?ax*(-sgn):az*(-sgn);
+        V3 edge=V3(cx,y0+h+.005f,cz)+(axis?ax*(sgn*hx):az*(sgn*hz));
+        for(int k=0;k<12;k++){
+          float a=-1.f+k/6.f,b=-1.f+(k+1)/6.f;
+          V3 A=edge+e*a,B=edge+e*b;
+          float width=.078f+.038f*hashf(k,axis+sgn+3,17);
+          // Taper the surface transfer at its inner edge, rather than a hard black border.
+          const uint32_t v0=(uint32_t)SM.v.size();
+          Col dark=hexc(0x4f4b44),light=hexc(0x8e8375);
+          SM.vert(A,V3(0,1,0),dark,38);SM.vert(B,V3(0,1,0),dark,38);
+          SM.vert(B+inward*width,V3(0,1,0),light,38);SM.vert(A+inward*width,V3(0,1,0),light,38);
+          if(dot(cross(B-A,inward),V3(0,1,0))>0.f)SM.idx.insert(SM.idx.end(),{v0,v0+1,v0+2,v0,v0+2,v0+3});
+          else SM.idx.insert(SM.idx.end(),{v0,v0+2,v0+1,v0,v0+3,v0+2});
+        }
+      }
     }
     edgeRails(cx, cz, rot, hx, hz, y0 + h, RK_LEDGE);
 }
 
-static void tree(float x, float z, float y0, float scale = 1.f) {
+static void tree(float x, float z, float y0, float scale = 1.f, bool streetPit = true) {
     Rng r((uint32_t)(x * 131 + z * 71 + 999));
-    SM.boxAA(V3(x - 0.75f, y0 - 0.02f, z - 0.75f), V3(x + 0.75f, y0 + 0.02f, z + 0.75f), hexc(0x4a3b2c), MAT_CONCRETE, 4);
+    if (streetPit) SM.boxAA(V3(x - 0.75f, y0 - 0.02f, z - 0.75f), V3(x + 0.75f, y0 + 0.02f, z + 0.75f), hexc(0x4a3b2c), MAT_CONCRETE, 4);
     float th = 2.6f * scale;
     SM.cylinder(frame(x, y0, z, 0), 0.12f * scale, th, 7, hexc(0x4d3d30), MAT_PLAIN, false, 0.08f * scale);
-    world.addBox(x, z, 0, 0.14f, 0.14f, y0, y0 + th + 2.f, SURF_WOOD, false);
-    for (int k = 0; k < 4; k++) {
-        V3 c(x + r.range(-0.8f, 0.8f) * scale, y0 + th + r.range(0.3f, 1.6f) * scale, z + r.range(-0.8f, 0.8f) * scale);
-        float rad = r.range(1.0f, 1.5f) * scale;
-        Col g = mixc(hexc(0x3f6b2a), hexc(0x6f8f35), r.f());
-        SM.sphere(mTranslate(c), V3(rad, rad * 0.8f, rad), 8, 5, g, MAT_FOLIAGE);
+    if (streetPit) world.addBox(x, z, 0, 0.14f, 0.14f, y0, y0 + th + 2.f, SURF_WOOD, false);
+    // An airy crown is a botanical hierarchy: trunk -> varied limbs ->
+    // fork -> oriented leaflet sprays. No enclosed opaque canopy spheres.
+    // The local RNG is private to this tree; gameplay generation and colliders
+    // use exactly the same code and are unaffected by visual branching.
+    float turn=r.range(0,TAU);
+    V3 trunk(x,y0+th,z);
+    for(int k=0;k<6;k++){
+        float a=turn+k*2.39996f, span=(k==5?.36f:r.range(.76f,1.13f))*scale;
+        V3 outward(std::cos(a),0,std::sin(a)),across(-outward.z,0,outward.x);
+        V3 branchBase=trunk-V3(0,(k%3)*.10f*scale,0);
+        V3 tip=branchBase+outward*span+V3(0,(k==5?1.67f:r.range(.40f,1.16f))*scale,0);
+        V3 mid=lerp3(branchBase,tip,.45f)+V3(0,.15f*scale,0);
+        SM.cylinder(mBasis(across,norm(mid-branchBase),norm(cross(across,norm(mid-branchBase))),branchBase),
+                    .062f*scale,len(mid-branchBase),7,hexc(0x514638),MAT_PLAIN,false,.036f*scale);
+        SM.limb(mid,tip,.060f*scale,.060f*scale,across,hexc(0x645441),MAT_PLAIN);
+        float rad=r.range(.82f,1.16f)*scale;
+        float species=r.range(.12f,.88f);
+        for(int j=0;j<5;j++){
+            float s=(j==0?-1.f:j==1?.86f:r.range(-.95f,.95f))*rad;
+            float reach=(j==2?.61f:j==3?-.43f:r.range(-.36f,.42f))*rad;
+            float lift=(j==4?.72f:r.range(-.04f,.46f))*rad;
+            V3 tuft=tip+across*s+outward*reach+V3(0,lift,0);
+            V3 fork=lerp3(mid,tip,.68f);
+            SM.limb(fork,tuft,.023f*scale,.022f*scale,across,hexc(0x625640),MAT_PLAIN);
+            float w=r.range(.42f,.62f)*rad;
+            // Each leaflet card is attached to a twig and rotated in 3D. A
+            // controlled gap between sprays leaves pockets of sky through the crown.
+            int sprays=13+r.irange(0,4);
+            for(int i=0;i<sprays;i++){
+                float az=r.range(0,TAU),v=r.range(-.27f,.87f),h=std::sqrt(1.f-v*v);
+                V3 dir(std::cos(az)*h,v,std::sin(az)*h);
+                V3 right=norm(cross(dir,V3(r.range(-.7f,.7f),1.f,r.range(-.7f,.7f))));
+                if(len(right)<.05f)right=across;
+                V3 cardNormal=norm(cross(right,dir));
+                V3 root=tuft+dir*(r.range(.10f,.43f)*w);
+                V3 end=root+dir*r.range(.54f,.91f)*scale;
+                float hw=r.range(.24f,.37f)*scale;
+                float tint=clampf(species*.56f+r.f()*.52f,0.f,1.f);
+                uint32_t v0=(uint32_t)SM.v.size();
+                int tone=(int)(255.f*tint);
+                SM.vert(root-right*hw,cardNormal,Col(0,0,tone),MAT_FOLIAGE);
+                SM.vert(root+right*hw,cardNormal,Col(255,0,tone),MAT_FOLIAGE);
+                SM.vert(end+right*hw,cardNormal,Col(255,255,tone),MAT_FOLIAGE);
+                SM.vert(end-right*hw,cardNormal,Col(0,255,tone),MAT_FOLIAGE);
+                SM.idx.insert(SM.idx.end(),{v0,v0+1,v0+2,v0,v0+2,v0+3});
+            }
+        }
     }
+    if (!streetPit) return;     // Existing court fence already blocks the trunk.
     // low iron tree-pit guard (grindable, NYC classic)
     float g = 0.8f, gy = y0 + 0.42f;
     V3 p[4] = {V3(x - g, gy, z - g), V3(x + g, gy, z - g), V3(x + g, gy, z + g), V3(x - g, gy, z + g)};
@@ -1497,20 +2476,80 @@ static void manhole(float x, float z, bool steam) {
 static void carGeom(MeshBuilder& mb, const M4& F, int type, Col body, float brake = 0) {
     float L = type == 3 ? 2.6f : 2.45f, Wd = 0.95f;
     float bodyTop = type == 3 ? 1.9f : 0.95f;
-    mb.box(F * mTranslate(V3(0, (0.3f + bodyTop) * 0.5f, 0)), V3(Wd, (bodyTop - 0.3f) * 0.5f, L), body, MAT_PAINTED);
-    mb.box(F * mTranslate(V3(0, 0.36f, 0)), V3(Wd + 0.02f, 0.06f, L + 0.04f), hexc(0x2a2a2a), MAT_PLAIN);   // bumpers/rocker
-    if (type != 3) {
-        mb.box(F * mTranslate(V3(0, 1.22f, -0.15f)), V3(Wd * 0.9f, 0.27f, 1.15f), body, MAT_PAINTED);
-        mb.box(F * mTranslate(V3(0, 1.2f, -0.15f)), V3(Wd * 0.92f, 0.2f, 1.1f), hexc(0x1d2630), MAT_PAINTED, 1 | 2 | 16 | 32);
-    } else {
-        mb.box(F * mTranslate(V3(0, 1.45f, 1.9f)), V3(Wd * 0.95f, 0.25f, 0.72f), hexc(0x1d2630), MAT_PAINTED, 16 | 1 | 2);
+    if(type==0)body=hexc(0xf0a622); // familiar ochre-yellow enamel in shade, not yellow-green
+    auto panel=[&](V3 a,V3 b,V3 c,V3 d,V3 normal,Col color,uint8_t material){
+        if(material==MAT_AUTOGLASS){
+            V3 v[4]={a,b,c,d};V3 localN=cross(b-a,c-a);
+            if(dot(localN,normal)<0){std::swap(v[0],v[3]);std::swap(v[1],v[2]);localN=-localN;}
+            uint32_t first=(uint32_t)mb.v.size();
+            for(auto& u:v){
+              Col coord((int)(clampf((u.x+1.f)*.5f,0.f,1.f)*255),
+                        (int)(clampf((u.y-.947f)/.533f,0.f,1.f)*255),
+                        (int)(clampf((u.z+1.4f)/2.5f,0.f,1.f)*255));
+              mb.vert(xPoint(F,u),norm(xDir(F,localN)),coord,material);}
+            mb.idx.insert(mb.idx.end(),{first,first+1,first+2,first,first+2,first+3});
+        }else mb.quadOut(xPoint(F,a),xPoint(F,b),xPoint(F,c),xPoint(F,d),xDir(F,normal),color,material);
+    };
+    if(type==3){
+        mb.box(F*mTranslate(V3(0,(.30f+bodyTop)*.5f,0)),V3(Wd,(bodyTop-.30f)*.5f,L),body,MAT_AUTOCOAT);
+        mb.box(F*mTranslate(V3(0,1.45f,1.9f)),V3(Wd*.95f,.25f,.72f),hexc(0x27343b),MAT_PAINTED,16|1|2);
+    }else{
+        // A separate belt line, tapered ends and sloped pillars keep the taxi,
+        // station sedan and town car readable in profile at street distance.
+        const float z[]={-L,-L+.22f,-1.30f,1.09f,L-.24f,L};
+        const float y[]={.75f,.88f,.95f,.94f,.82f,.72f};
+        const float w[]={.80f,.92f,Wd,Wd,.92f,.80f};
+        for(int i=0;i<5;i++){
+            int j=i+1;
+            // Hood/boot are crowned, with folded shoulders and a shallow crease catching the actual sun.
+            for(int side:{-1,1}){
+                panel(V3(0,y[i]+.031f,z[i]),V3(side*w[i]*.79f,y[i]+.018f,z[i]),V3(side*w[j]*.79f,y[j]+.018f,z[j]),V3(0,y[j]+.031f,z[j]),V3(0,1,0),body,MAT_AUTOCOAT);
+                panel(V3(side*w[i]*.79f,y[i]+.018f,z[i]),V3(side*w[i],y[i]-.033f,z[i]),V3(side*w[j],y[j]-.033f,z[j]),V3(side*w[j]*.79f,y[j]+.018f,z[j]),V3(side*.31f,1,0),body,MAT_AUTOCOAT);
+            }
+            for(int s:{-1,1})
+                panel(V3(s*w[i],y[i]-.033f,z[i]),V3(s*w[j],y[j]-.033f,z[j]),V3(s*(w[j]-.045f),.34f,z[j]),V3(s*(w[i]-.045f),.34f,z[i]),V3(s,0,0),body,MAT_AUTOCOAT);
+        }
+        for(int end:{0,5})
+            panel(V3(-w[end],y[end],z[end]),V3(w[end],y[end],z[end]),V3(w[end]-.045f,.34f,z[end]),V3(-w[end]+.045f,.34f,z[end]),V3(0,0,end?1:-1),shade(body,.92f),MAT_AUTOCOAT);
+        const float fw=.894f,rw=.739f,sy=.947f,ty=1.48f;
+        const Col glass=hexc(0x35444a);
+        for(int s:{-1,1}){
+            panel(V3(s*fw,sy,-1.38f),V3(s*rw,ty,-.85f),V3(s*rw,ty,.39f),V3(s*fw,sy,1.06f),V3(s,0,0),glass,MAT_AUTOGLASS);
+            for(float q:{-.83f,-.15f,.41f}){
+                float foot=q<-.8f?-1.35f:(q>.4f?1.03f:-.15f);
+                panel(V3(s*(fw+.006f),sy,foot-.035f),V3(s*(rw+.006f),ty,q-.035f),V3(s*(rw+.006f),ty,q+.035f),V3(s*(fw+.006f),sy,foot+.035f),V3(s,0,0),shade(body,.67f),MAT_PAINTED);
+            }
+        }
+        for(int s:{-1,1}){
+            float bottom=s<0?-1.38f:1.06f,top=s<0?-.85f:.39f;
+            panel(V3(-fw,sy,bottom),V3(fw,sy,bottom),V3(rw,ty,top),V3(-rw,ty,top),V3(0,.3f,s),glass,MAT_AUTOGLASS);
+        }
+        mb.box(F*mTranslate(V3(0,1.492f,-.23f)),V3(rw,.015f,.64f),body,MAT_AUTOCOAT);
     }
-    for (int i = 0; i < 4; i++) {
-        float sx = (i & 1) ? Wd * 0.92f : -Wd * 0.92f, sz = (i & 2) ? L * 0.62f : -L * 0.62f;
-        mb.box(F * mTranslate(V3(sx, 0.32f, sz)), V3(0.12f, 0.32f, 0.32f), hexc(0x111111), MAT_PLAIN);
+    for(int s:{-1,1}){
+        mb.box(F*mTranslate(V3(0,.43f,s*(L+.005f))),V3(.84f,.06f,.045f),hexc(0x3e403f),MAT_METAL);
+        for(int axle:{-1,1}){
+            M4 hub=F*mTranslate(V3(s*.82f,.311f,axle*L*.62f))*mRotZ(-s*PI/2);
+            mb.cylinder(hub,.306f,.166f,12,hexc(0x252624),MAT_PLAIN);
+            mb.cylinder(hub*mTranslate(V3(0,.167f,0)),.177f,.015f,12,hexc(0x9f9e96),MAT_METAL);
+        }
     }
-    mb.box(F * mTranslate(V3(0.6f, 0.75f, L + 0.005f)), V3(0.18f, 0.07f, 0.01f), hexc(0xfff4d0), MAT_EMISSIVE);
-    mb.box(F * mTranslate(V3(-0.6f, 0.75f, L + 0.005f)), V3(0.18f, 0.07f, 0.01f), hexc(0xfff4d0), MAT_EMISSIVE);
+    mb.box(F * mTranslate(V3(0.6f, 0.75f, L + 0.005f)), V3(0.18f, 0.07f, 0.01f), hexc(0xd8d1b3), MAT_METAL);
+    mb.box(F * mTranslate(V3(-0.6f, 0.75f, L + 0.005f)), V3(0.18f, 0.07f, 0.01f), hexc(0xd8d1b3), MAT_METAL);
+    // Front fascia, thin metal surround, lower intake and discrete amber corner lenses.
+    // These are vehicle-local geometry, stationary on both parked and moving cabs.
+    mb.box(F*mTranslate(V3(0,.692f,L+.024f)),V3(.44f,.090f,.022f),hexc(0x171b1c),MAT_PLAIN);
+    for(float yy:{.617f,.669f,.718f,.772f})
+      mb.box(F*mTranslate(V3(0,yy,L+.052f)),V3(.42f,.008f,.009f),hexc(0x9b9c96),MAT_METAL);
+    mb.box(F*mTranslate(V3(0,.485f,L+.058f)),V3(.33f,.027f,.009f),hexc(0x17191a),MAT_PLAIN);
+    for(float side:{-1.f,1.f}){
+      mb.box(F*mTranslate(V3(side*.794f,.704f,L+.015f)),V3(.040f,.065f,.026f),hexc(0xc56e21),MAT_PAINTED);
+      for(float z:{-.72f,.28f}){
+        mb.box(F*mTranslate(V3(side*(Wd+.009f),.826f,z)),V3(.015f,.018f,.086f),hexc(0x383939),MAT_METAL);
+        mb.box(F*mTranslate(V3(side*(Wd+.006f),.570f,z-.10f)),V3(.006f,.18f,.008f),shade(body,.48f),MAT_PLAIN);
+      }
+      mb.box(F*mTranslate(V3(side*1.013f,1.011f,.60f)),V3(.078f,.052f,.101f),shade(body,.78f),MAT_AUTOCOAT);
+    }
     Col tail = brake > 0.5f ? hexc(0xff2a1a) : hexc(0x8a1010);
     mb.box(F * mTranslate(V3(0.65f, 0.78f, -L - 0.005f)), V3(0.15f, 0.07f, 0.01f), tail, MAT_EMISSIVE);
     mb.box(F * mTranslate(V3(-0.65f, 0.78f, -L - 0.005f)), V3(0.15f, 0.07f, 0.01f), tail, MAT_EMISSIVE);
@@ -1547,12 +2586,12 @@ static void storefront(V3 o, V3 r, V3 n, float w, const std::string& name, Col s
     // piers
     Col pier = hexc(0x5b5048);
     M4 P0 = mBasis(r, up, n, o + r * 0.25f + up * (sfH * 0.5f) + n * 0.12f);
-    SM.box(P0, V3(0.25f, sfH * 0.5f, 0.12f), pier, MAT_CONCRETE);
+    SM.box(P0, V3(0.25f, sfH * 0.5f, 0.12f), pier, MAT_FACADE_STONE);
     M4 P1 = mBasis(r, up, n, o + r * (w - 0.25f) + up * (sfH * 0.5f) + n * 0.12f);
-    SM.box(P1, V3(0.25f, sfH * 0.5f, 0.12f), pier, MAT_CONCRETE);
+    SM.box(P1, V3(0.25f, sfH * 0.5f, 0.12f), pier, MAT_FACADE_STONE);
     // kick plate + glass
     M4 K = mBasis(r, up, n, o + r * (w * 0.5f) + up * 0.3f + n * 0.08f);
-    SM.box(K, V3(w * 0.5f - 0.5f, 0.3f, 0.08f), hexc(0x4a4540), MAT_METAL);
+    SM.box(K, V3(w * 0.5f - 0.5f, 0.3f, 0.08f), hexc(0x4a4540), MAT_FACADE_STONE);
     float doorW = 1.1f, doorX = rng.chance(0.5f) ? 0.9f : w - 0.9f - doorW;
     V3 gl0 = o + r * 0.5f + up * 0.6f + n * 0.03f;
     V3 g0 = gl0, g1 = o + r * (w - 0.5f) + up * 0.6f + n * 0.03f;
@@ -1561,6 +2600,23 @@ static void storefront(V3 o, V3 r, V3 n, float w, const std::string& name, Col s
     V3 d0 = o + r * doorX + n * 0.05f;
     M4 D = mBasis(r, up, n, d0 + r * (doorW * 0.5f) + up * 1.2f);
     SM.box(D, V3(doorW * 0.5f, 1.2f, 0.03f), hexc(0x2c2a28), MAT_PAINTED);
+    // Glazed door and thin metal framing: a solid painted slab used to
+    // conceal most of the storefront, including the entrance itself.
+    V3 doorGl=d0+r*.10f+up*.48f+n*.04f;
+    SM.quadN(doorGl,doorGl+r*(doorW-.2f),doorGl+r*(doorW-.2f)+up*1.72f,
+             doorGl+up*1.72f,n,hexc(0xd0cdc4),MAT_SHOPGLASS);
+    M4 pull=mBasis(r,up,n,d0+r*(doorW-.17f)+up*1.03f+n*.095f);
+    SM.box(pull,V3(.025f,.155f,.03f),hexc(0xa6a29a),MAT_METAL);
+    int panes=std::max(2,(int)std::round((w-1.0f)/1.65f));
+    Col bronze=hexc(0x514b40);
+    for(int k=1;k<panes;k++){
+        float x=.5f+(w-1.0f)*k/panes;
+        if(x>doorX-.04f && x<doorX+doorW+.04f) continue;
+        SM.box(mBasis(r,up,n,o+r*x+up*2.05f+n*.065f),
+               V3(.027f,1.45f,.037f),bronze,MAT_METAL);
+    }
+    SM.box(mBasis(r,up,n,o+r*(w*.5f)+up*2.64f+n*.061f),
+           V3((w-1.f)*.5f,.033f,.027f),bronze,MAT_METAL);
     // transom band + sign
     M4 T = mBasis(r, up, n, o + r * (w * 0.5f) + up * 3.75f + n * 0.1f);
     SM.box(T, V3(w * 0.5f - 0.5f, 0.25f, 0.1f), hexc(0x3d3935), MAT_PAINTED);
@@ -1597,7 +2653,21 @@ static void fireEscape(V3 o, V3 r, V3 n, float w, int floors) {
     for (int f = 0; f < floors; f++) {
         float y = 4.8f + 3.3f * f + 0.2f;
         V3 b0 = o + V3(0, y, 0), b1 = b0 + r * w;
-        SM.box(mBasis(r, V3(0, 1, 0), n, (b0 + b1) * 0.5f + n * 0.6f), V3(w * 0.5f, 0.03f, 0.6f), C_IRON, MAT_METAL);
+        // Slatted open fire-escape: actual light leaks through the gaps,
+        // and shadow geometry is shared by the visibility and shadow passes.
+        V3 up(0,1,0);
+        auto railBeam=[&](V3 p,V3 q,float width,float height){
+            SM.limb(p,q,width,height,up,C_IRON,MAT_METAL);
+        };
+        railBeam(b0+n*.025f,b1+n*.025f,.055f,.065f);
+        railBeam(b0+n*1.175f,b1+n*1.175f,.055f,.065f);
+        int grates=std::max(3,(int)std::ceil(w/.095f));
+        for(int j=0;j<=grates;j++){
+            float u=w*j/grates;V3 p=b0+r*u;
+            SM.quadOut(p,p+n*1.2f,p+n*1.2f+r*.025f,p+r*.025f,up,C_IRON,MAT_METAL);
+            SM.quadOut(p,p+n*1.2f,p+n*1.2f-up*.024f,p-up*.024f,-r,shade(C_IRON,1.10f),MAT_METAL);
+        }
+        railBeam(b0+n*.61f,b1+n*.61f,.032f,.037f);
         V3 t0 = b0 + n * 1.2f + V3(0, 0.9f, 0), t1 = b1 + n * 1.2f + V3(0, 0.9f, 0);
         SM.limb(t0, t1, 0.04f, 0.04f, V3(0, 1, 0), C_IRON, MAT_METAL);
         SM.limb(b0 + n * 1.2f, t0, 0.04f, 0.04f, V3(1, 0, 0), C_IRON, MAT_METAL);
@@ -1608,7 +2678,18 @@ static void fireEscape(V3 o, V3 r, V3 n, float w, int floors) {
         }
         if (f + 1 < floors) {   // diagonal stair to the next balcony
             V3 s0 = b0 + r * (w * 0.2f) + n * 0.6f, s1 = b0 + r * (w * 0.75f) + n * 0.6f + V3(0, 3.3f, 0);
-            SM.limb(s0, s1, 0.5f, 0.05f, n, C_IRON, MAT_METAL);
+            // Angled stringers and genuine horizontal metal treads instead
+            // of a single broad sloping beam.
+            for(int side:{-1,1})
+                SM.limb(s0+n*(side*.235f),s1+n*(side*.235f),.055f,.10f,n,C_IRON,MAT_METAL);
+            constexpr int steps=18;
+            for(int j=0;j<steps;j++){
+                V3 p=lerp3(s0,s1,(j+.35f)/steps);
+                V3 a=p-n*.24f,b=p+n*.24f;
+                V3 d=r*.12f;
+                SM.quadOut(a-d,b-d,b+d,a+d,V3(0,1,0),shade(C_IRON,1.12f),MAT_METAL);
+                SM.quadOut(a+d,b+d,b+d-V3(0,.026f,0),a+d-V3(0,.026f,0),r,C_IRON,MAT_METAL);
+            }
         }
     }
 }
@@ -1636,6 +2717,72 @@ static void building(float x0, float z0, float x1, float z1, float h, int style,
         SM.boxAA(V3(x0 - 0.12f, 4.7f, z0 - 0.12f), V3(x1 + 0.12f, 4.95f, z1 + 0.12f), cor, MAT_CONCRETE, trimFaces);   // storefront cornice line
     } else {
         SM.boxAA(V3(x0 + 1, h, z0 + 1), V3(x1 - 1, h + 3, z1 - 1), hexc(0x5b6066), MAT_CONCRETE);
+    }
+    // Profile the masonry bays along the playable streets. Distant skyline
+    // shells retain the material-only treatment. Match the openings in windowMask.
+    if(style!=2 && x0<70 && x1>-70 && z0<100 && z1>-70){
+        const float spacing=style==1?3.f:2.7f, floorH=style==1?3.6f:3.3f;
+        const float halfW=style==1?.7f:.625f, winH=style==1?2.3f:1.85f;
+        auto trimFace=[&](int bit,float wall,float lo,float hi,bool xFace,float sign){
+            if(!(wallFaces&bit) || std::abs(wall)>100) return;
+            lo=std::max(lo,-75.f); hi=std::min(hi,105.f);
+            V3 out=xFace?V3(sign,0,0):V3(0,0,sign);
+            V3 u=xFace?V3(0,0,1):V3(1,0,0), up(0,1,0);
+            for(float center=(std::floor(lo/spacing)+.5f)*spacing;
+                center+halfW+.20f<hi;center+=spacing){
+                if(center-halfW-.20f<lo) continue;
+                V3 c=xFace?V3(wall,0,center):V3(center,0,wall);
+                for(float y=4.8f+(style==1?.70f:.75f);y+winH+.24f<h && y<23;y+=floorH){
+                    // Bevelled drip sill with a visible underside, not a thick
+                    // rectangular window sticker. Volumes sit outside the wall.
+                    auto sill=[&](float level,float width,float depth,Col stone){
+                        V3 l=c-u*width+up*level, r=c+u*width+up*level;
+                        V3 foot=out*(depth*.60f)-up*.105f, lip=out*depth-up*.043f, top=out*(depth-.015f);
+                        SM.quadOut(l,r,r+top,l+top,up,stone,MAT_GRANITE);
+                        SM.quadOut(l+top,r+top,r+lip,l+lip,out,stone,MAT_GRANITE);
+                        SM.quadOut(l+lip,r+lip,r+foot,l+foot,out,shade(stone,.83f),MAT_GRANITE);
+                        SM.quadOut(l,l+top,l+lip,l+foot,u*-1.f,stone,MAT_GRANITE);
+                        SM.quadOut(r,r+top,r+lip,r+foot,u,stone,MAT_GRANITE);
+                    };
+                    Col accent=style==1?shade(col,.94f):mixc(col,hexc(0xb9aa97),.69f);
+                    sill(y,halfW+.14f,.22f,accent);
+                    if(style==1) sill(y+winH+.19f,halfW+.21f,.17f,accent);
+                    // Outer rebate, recessed dark frame and raised sash. Geometry keeps the
+                    // same openings and wall face positions; nothing changes collision.
+                    auto profile=[&](float x,float yy,float wx,float hy,float depth,Col color){
+                        M4 F=mBasis(u,up,out,c+u*x+up*yy+out*(depth*.5f+.009f));
+                        // Matte painted timber/oxidised iron do not reflect a broad white sky.
+                        SM.box(F,V3(wx,hy,depth*.5f),color,MAT_PLAIN,63&~32);
+                    };
+                    // Recessed black channel, raised narrow inner sash and a finer weathered bead.
+                    // Brick-townhouse profiles range from umber to charcoal; limestone uses
+                    // narrow black metal. Do not copy one gray outline around every aperture.
+                    float variation=hashf((int)center,(int)(wall*3),(int)y);
+                    Col frame=style==1?mixc(hexc(0x171b1b),hexc(0x343936),variation*.45f):
+                          mixc(hexc(0x262018),hexc(0x493a2a),variation*.52f);
+                    Col dark=shade(frame,.52f),bead=mixc(frame,hexc(style==1?0x8e8d80:0x9b8670),.43f);
+                    for(int side:{-1,1}){
+                        profile(side*(halfW-.010f),y+winH*.5f,.027f,winH*.5f,.045f,dark);
+                        profile(side*(halfW-.059f),y+winH*.5f,.023f,winH*.5f-.020f,.083f,frame);
+                        profile(side*(halfW-.080f),y+winH*.5f,.008f,winH*.5f-.048f,.088f,bead);
+                    }
+                    for(int end:{0,1}){
+                        float yy=end?y+winH:y;
+                        float sign=end?-1.f:1.f;
+                        profile(0,yy+sign*.012f,halfW,.026f,.045f,dark);
+                        profile(0,yy+sign*.059f,halfW-.024f,.023f,.083f,frame);
+                        profile(0,yy+sign*.080f,halfW-.070f,.008f,.087f,bead);
+                    }
+                    profile(0,y+winH*.55f,halfW-.077f,.021f,.093f,dark);
+                    profile(0,y+winH*.55f+.019f,halfW-.087f,.007f,.102f,bead);
+                    // Brick arches/lintels differ from ashlar surrounds. Small drip edges
+                    // create real shadow under the masonry but leave the dark sash readable.
+                    if(style!=1)profile(0,y+winH+.074f,halfW+.09f,.020f,.070f,shade(accent,.84f));
+                }
+            }
+        };
+        trimFace(1,x1,z0,z1,true,1); trimFace(2,x0,z0,z1,true,-1);
+        trimFace(16,z1,x0,x1,false,1); trimFace(32,z0,x0,x1,false,-1);
     }
     if (roofStuff && style != 2) {
         float w = x1 - x0, d = z1 - z0;
@@ -1695,7 +2842,7 @@ static void facadeRow(V3 left, V3 out, float length, float depth, uint32_t seed,
 
 static void stripeQuad(V3 a, V3 dirLong, V3 dirWide, float L, float W, Col c) {
     V3 p0 = a, p1 = a + dirWide * W, p2 = p1 + dirLong * L, p3 = a + dirLong * L;
-    SM.quadOut(p0, p1, p2, p3, V3(0, 1, 0), c, MAT_PLAIN);
+    SM.quadOut(p0, p1, p2, p3, V3(0, 1, 0), c, MAT_ROADPAINT);
 }
 
 static void buildStreets() {
@@ -1814,14 +2961,29 @@ static void buildNW() {
 static void buildFountain(float cx, float cz) {
     const int N = 24;
     float rOut = 5.0f, rIn = 4.5f, top = SH + 0.5f;
-    Col rim = hexc(0xb9b2a4);
+    Col rim = hexc(0xa6a090);
     for (int i = 0; i < N; i++) {
         float a0 = TAU * i / N, a1 = TAU * (i + 1) / N, am = (a0 + a1) * 0.5f;
         float rm = (rOut + rIn) * 0.5f;
         float segL = 2 * rm * std::sin(PI / N) + 0.06f;
         V3 c = V3(cx, 0, cz) + V3(std::sin(am), 0, std::cos(am)) * rm;
-        Col t = shade(rim, 1.1f);
-        solidBox(c.x, c.z, am, segL * 0.5f, (rOut - rIn) * 0.5f, SH, top, rim, MAT_GRANITE, SURF_CONCRETE, false, &t);
+        // Retain original collision/rail geometry. Build wedge-shaped coping
+        // instead of intersecting rectangular blocks with overlapping flat tops.
+        world.addBox(c.x,c.z,am,segL*.5f,(rOut-rIn)*.5f,SH,top,SURF_CONCRETE,false);
+        const float rs[]={rOut-.045f,rOut-.045f,rOut,rOut,rOut-.028f,rIn+.025f,rIn,rIn};
+        const float ys[]={SH,top-.12f,top-.10f,top-.035f,top,top,top-.025f,SH};
+        const float tone[]={.77f,.68f,.89f,1.08f,1.02f,.86f,.69f};
+        auto stoneAt=[&](float a,int j){return V3(cx+std::sin(a)*rs[j],ys[j],cz+std::cos(a)*rs[j]);};
+        float piece=.91f+.10f*hashf(i,21,6);
+        for(int j=0;j<7;j++){
+            float s0=a0+.0014f,s1=a1-.0014f;
+            V3 outward(std::sin(am)*(ys[j+1]-ys[j]),rs[j]-rs[j+1],std::cos(am)*(ys[j+1]-ys[j]));
+            SM.quadOut(stoneAt(s0,j),stoneAt(s1,j),stoneAt(s1,j+1),stoneAt(s0,j+1),
+                outward,shade(rim,piece*tone[j]),MAT_GRANITE);
+            // Mortar fills rather than leaves a light leak between stones.
+            SM.quadOut(stoneAt(s1,j),stoneAt(a1+.0014f,j),stoneAt(a1+.0014f,j+1),stoneAt(s1,j+1),
+                outward,shade(rim,.63f*tone[j]),MAT_GRANITE);
+        }
         V3 p0 = V3(cx + std::sin(a0) * rm, top, cz + std::cos(a0) * rm), p1 = V3(cx + std::sin(a1) * rm, top, cz + std::cos(a1) * rm);
         addRailW(p0, p1, RK_LEDGE);
     }
@@ -1837,13 +2999,70 @@ static void buildFountain(float cx, float cz) {
     for (int i = 0; i < N; i++) WM.idx.insert(WM.idx.end(), {c0, c0 + 1 + (uint32_t)i, c0 + 1 + (uint32_t)((i + 1) % N)});
     world.pools.push_back({cx, cz, rIn, SH + 0.05f});
     // centre sculpture: pedestal, bowl, spout
-    Col stone = hexc(0xc9c1b0);
-    SM.cylinder(frame(cx, SH, cz, 0), 0.8f, 1.1f, 12, stone, MAT_GRANITE);
-    SM.cylinder(frame(cx, SH + 1.1f, cz, 0), 0.6f, 0.25f, 12, stone, MAT_GRANITE, true, 1.9f);
-    SM.cylinder(frame(cx, SH + 1.35f, cz, 0), 1.9f, 0.12f, 12, stone, MAT_GRANITE);
-    SM.cylinder(frame(cx, SH + 1.47f, cz, 0), 0.25f, 0.9f, 8, stone, MAT_GRANITE, true, 0.12f);
+    Col stone = hexc(0xb5ab96);
+    auto course=[&](float y,float h,float r,float rTop,float light,int segments){
+        SM.cylinder(frame(cx,SH+y,cz,0),r,h,segments,shade(stone,light),MAT_BASINSTONE,true,rTop);
+    };
+    course(.015f,.37f,.87f,.82f,.81f,32);course(.385f,.055f,.82f,.76f,.85f,32);
+    course(.44f,.56f,.76f,.72f,.89f,32);course(1.f,.10f,.72f,.82f,.84f,32);
+    course(1.10f,.235f,.82f,1.87f,.91f,48);course(1.335f,.086f,1.87f,1.90f,.83f,48);
+    course(1.421f,.042f,1.90f,1.88f,1.02f,48);
+    WM.cylinder(frame(cx,SH+1.462f,cz,0),1.824f,.004f,48,enc,5);
+    course(1.467f,.085f,.335f,.282f,.84f,24);course(1.552f,.68f,.254f,.142f,.93f,24);
+    course(2.232f,.098f,.142f,.135f,.82f,24);
+    SM.cylinder(frame(cx,SH+2.33f,cz,0),.128f,.036f,20,hexc(0x736d59),MAT_METAL,true,.118f);
     world.addBox(cx, cz, 0, 0.8f, 0.8f, SH, SH + 1.1f, SURF_CONCRETE);
     world.addBox(cx, cz, 0, 1.3f, 1.3f, SH + 1.1f, SH + 1.47f, SURF_CONCRETE);
+    // A narrow clear core and a few broken overflow rivulets live in the
+    // existing transparent water pass. They have no collision or emitter state.
+    auto stream=[&](V3 from,V3 to,float startR,float endR,int kind,int seed){
+        const int M=7,H=8;
+        uint32_t first=(uint32_t)WM.v.size();
+        V3 travel=to-from, axis=norm(travel);
+        V3 side=norm(cross(axis,V3(1,0,0))), other=cross(axis,side);
+        for(int j=0;j<=H;j++){
+            float u=(float)j/H, rad=startR+(endR-startR)*u;
+            V3 center=from+travel*u;
+            if(kind==3)rad*=.92f+.5f*std::sin(u*PI);
+            if(kind==4) center.y+=(1-u)*u*.42f;
+            for(int i=0;i<M;i++){
+                float a=TAU*i/M;
+                V3 outward=side*std::cos(a)+other*std::sin(a);
+                WM.vert(center+outward*rad,outward,Col((int)(u*248),seed%255,235),kind);
+            }
+        }
+        for(int j=0;j<H;j++)for(int i=0;i<M;i++){
+            uint32_t a=first+j*M+i,b=first+j*M+(i+1)%M;
+            WM.idx.insert(WM.idx.end(),{a,b,b+M,a,b+M,a+M});
+        }
+    };
+    stream(V3(cx,SH+2.35f,cz),V3(cx+.035f,SH+4.f,cz+.014f),.11f,.039f,3,111);
+    // Offset narrow filaments inside the jet give a braided stream silhouette.
+    for(int q=0;q<7;q++){
+      float a=TAU*q/7.f;V3 d(std::sin(a),0,std::cos(a));
+      stream(V3(cx,SH+2.35f,cz)+d*.079f,V3(cx+.035f,SH+3.90f+.14f*hashf(q,9,1),cz+.014f)+d*.043f,.022f,.015f,3,31+39*q);
+    }
+    for(int i=0;i<17;i++){
+        float a=(i+.17f*hashf(i,5,4))*TAU/17;
+        V3 side(std::sin(a),0,std::cos(a));
+        stream(V3(cx,SH+1.46f,cz)+side*1.86f,
+               V3(cx,top-.12f,cz)+side*(2.03f+.18f*hashf(i,3,8)),
+               .018f+.015f*hashf(i,1,7),.011f,4,13*i);
+    }
+    // Continuous falling curtain; the animated world-space opacity leaves varying transparent
+    // windows in the sheet so the separate rivulets are still readable. No collision or physics.
+    {const int N=64,H=7;uint32_t first=(uint32_t)WM.v.size();
+      for(int row=0;row<=H;row++){
+        float f=(float)row/H,r=1.86f+.24f*f;
+        float y=(SH+1.46f)*(1.f-f)+(top-.12f)*f;
+        for(int i=0;i<N;i++){float a=TAU*i/N;V3 d(std::sin(a),0,std::cos(a));
+          float var=.009f*std::sin(a*15.f+f*2.f);
+          WM.vert(V3(cx,y,cz)+d*(r+var),d,Col((int)(255*f),i*4,235),6);}
+      }
+      for(int row=0;row<H;row++)for(int i=0;i<N;i++){
+        uint32_t a=first+row*N+i,b=first+row*N+(i+1)%N;
+        WM.idx.insert(WM.idx.end(),{a,b,b+N,a,b+N,a+N});}
+    }
     emitters.push_back({V3(cx, SH + 2.35f, cz), V3(0, 1, 0), EM_FOUNTAIN, 240.f});
     emitters.push_back({V3(cx, SH + 1.5f, cz), V3(0, 1, 0), EM_POOLSPLASH, 90.f});
     world.addGap("FOUNTAIN GAP", 1000, cx, cz, 0, rIn * 0.8f, rIn * 0.8f, top + 0.3f);
@@ -1851,7 +3070,7 @@ static void buildFountain(float cx, float cz) {
 
 static void buildPlaza() {
     // pavers + glass office tower on the east with a raised terrace, stairs and brick banks
-    overlay(14, -57, 58, -12, SH + SURFACE_EPS, hexc(0x9a5b47), MAT_PAVERS);
+    overlay(14, -57, 58, -12, SH + SURFACE_EPS, hexc(0x895d4d), MAT_PAVERS);
     building(58, -57, 200, -12, 96, 2, hexc(0x8899aa), 21);
     float tTop = SH + 1.05f;
     Col gran = hexc(0x9a968f), gtop = hexc(0xa8a49c);
@@ -1922,13 +3141,29 @@ static void chainFence(V3 a, V3 b, float h) {
     V3 d = b - a; float L = lenXZ(d);
     V3 dir = d / std::max(L, 1e-4f), n = cross(V3(0, 1, 0), dir);
     V3 A = a, B = b, Bt = b + V3(0, h, 0), At = a + V3(0, h, 0);
-    SM.quadOut(A, B, Bt, At, n, hexc(0x9ea4a8), MAT_FENCE);
+    // Geometry covers exactly the physical chain-link panel, with actual aperture
+    // from a continuous alpha mask rather than sharp depth-tested subpixel triangles.
+    FM.quadOut(A,B,Bt,At,n,hexc(0x45473f),MAT_FENCE);
     int posts = std::max(1, (int)(L / 3.0f));
     for (int i = 0; i <= posts; i++) {
         V3 p = a + d * ((float)i / posts);
-        SM.cylinder(frame(p.x, p.y, p.z, 0), 0.045f, h + 0.05f, 6, hexc(0x8a9094), MAT_METAL);
+        SM.cylinder(frame(p.x,p.y,p.z,0),.052f,h+.05f,8,hexc(0x8a9094),MAT_METAL);
+        // Visible galvanised collar, lower tension straps and dark shoe at the concrete footing.
+        SM.cylinder(frame(p.x,p.y+.006f,p.z,0),.078f,.044f,8,hexc(0x484b46),MAT_METAL);
+        for(float tier:{.32f,1.46f,2.60f,3.72f}){
+            if(tier>=h)continue;
+            SM.cylinder(frame(p.x,p.y+tier,p.z,0),.061f,.033f,8,hexc(0x666d66),MAT_METAL);
+        }
     }
-    SM.limb(At, Bt, 0.05f, 0.05f, V3(0, 1, 0), hexc(0x8a9094), MAT_METAL);
+    // Galvanised tubular rails and darkened tension bands give the eye
+    // a stable silhouette where individual wire diamonds become subpixel.
+    SM.limb(At, Bt, .055f, .055f, V3(0, 1, 0), hexc(0xb4b7a9), MAT_METAL);
+    V3 lift(0,.27f,0);
+    SM.limb(A+lift, B+lift, .033f, .033f, V3(0,1,0), hexc(0x646b63), MAT_METAL);
+    for (int end=0; end<2; ++end) {
+        V3 p=end?B:A, strap=p+dir*(end?-.14f:.14f)+n*.025f;
+        SM.limb(strap+lift,strap+V3(0,h-.09f,0),.022f,.022f,dir,hexc(0x9f9e8d),MAT_METAL);
+    }
     V3 m = (a + b) * 0.5f;
     world.addBox(m.x, m.z, std::atan2(dir.x, dir.z), 0.06f, L * 0.5f, a.y - 0.3f, a.y + h, SURF_METAL, false);
 }
@@ -1960,7 +3195,7 @@ static void buildCourt() {
     auto L = [&](float ax, float az, float bx, float bz) {
         V3 a(ax, courtBase + SURFACE_STEP * 2, az), b(bx, courtBase + SURFACE_STEP * 2, bz);
         V3 d = norm(b - a), n = cross(V3(0, 1, 0), d) * 0.05f;
-        SM.quadOut(a - n, b - n, b + n, a + n, V3(0, 1, 0), line, MAT_PLAIN);
+        SM.quadOut(a - n, b - n, b + n, a + n, V3(0, 1, 0), line, MAT_COURTLINE);
     };
     L(x0 + 1.5f, z0 + 1.5f, x1 - 1.5f, z0 + 1.5f); L(x1 - 1.5f, z0 + 1.5f, x1 - 1.5f, z1 - 1.5f);
     L(x1 - 1.5f, z1 - 1.5f, x0 + 1.5f, z1 - 1.5f); L(x0 + 1.5f, z1 - 1.5f, x0 + 1.5f, z0 + 1.5f);
@@ -1978,13 +3213,18 @@ static void buildCourt() {
     chainFence(V3(x1 + 0.5f, fy, 33.5f), V3(x1 + 0.5f, fy, z1 + 0.5f), fh);
     chainFence(V3(x1 + 0.5f, fy, z1 + 0.5f), V3(x0 - 0.5f, fy, z1 + 0.5f), fh);
     chainFence(V3(x0 - 0.5f, fy, z1 + 0.5f), V3(x0 - 0.5f, fy, z0 - 0.5f), fh);
+    // Volunteers growing along the two closed fence runs: trunks stay on
+    // the existing solid boundary, clear of gates, rails and the ramps.
+    tree(x1 + .5f, 40.f, SH, 1.52f, false);
+    tree(x1 + .5f, 25.f, SH, 1.34f, false);
+    tree(x0 - .5f, 38.f, SH, 1.12f, false);
     signBoard(V3(-33, SH + 3.2f, z0 - 0.62f), V3(-1, 0, 0), V3(0, 1, 0), V3(0, 0, -1), 5.4f, 0.55f, "THE CAGE", hexc(0x1f6b3a), C_WHITE, false);
     hoop(-33, 17.0f, 0);
     // skater corner of the court: quarter pipe, funbox, flat bar, kicker
     quarterPipe(-33, 44.9f, 0, 5.0f, 2.6f, 1.9f, 1.05f);
     {
         float cx = -33, cz = 34.5f, top = SH + 0.6f;
-        Col t = hexc(0xc9a36e);
+        Col t = hexc(0x9e8266);
         solidBox(cx, cz, 0, 1.6f, 1.3f, SH, top, hexc(0x9a7a50), MAT_WOOD, SURF_WOOD, false, &t);
         edgeRails(cx, cz, 0, 1.6f, 1.3f, top, RK_WOOD, false);
         kicker(cx, cz - 1.3f - 0.9f, 0, 1.6f, 0.9f, 0.6f);
@@ -2109,7 +3349,7 @@ static void buildSE() {
         }
     }
     SM.boxAA(V3(30.5f, SH + 3.3f, 7.5f), V3(69.5f, SH + 3.75f, 12.3f), hexc(0x3b5f3a), MAT_PAINTED);
-    overlay(30, 12.45f, 69.5f, 45, SH + SURFACE_EPS, hexc(0x8d8272), MAT_CONCRETE);
+    overlay(30, 12.45f, 69.5f, 45, SH + SURFACE_EPS, hexc(0x8d8272), 42); // district concrete
     {   // dumpster with a plywood kicker leaning on it
         Col dc = hexc(0x2f6b3f), dt = hexc(0x3d7a4d);
         solidBox(38, 25, 0, 1.0f, 2.0f, SH, SH + 1.3f, dc, MAT_PAINTED, SURF_METAL, false, &dt);
@@ -2462,6 +3702,7 @@ static V3 SPAWN_POS(3.0f, 0.0f, 22.0f);
 static float SPAWN_YAW = PI;
 
 static void buildLevel() {
+    FM.clear();
     // Level-local state must restart with the level for deterministic rebuilds.
     // Adapted from adeism/OSkate arena/01a0cbce-oskate.
     shopIdx = 0;
@@ -3334,9 +4575,9 @@ void Player::update(const Input& in, float dt) {
 static MeshBuilder DM;   // dynamic geometry, rebuilt every frame
 
 struct Outfit {
-    Col skin = hexc(0xc68a5a), shirt = hexc(0xc8302a), pants = hexc(0x2c3e66), shoes = hexc(0xe6e6e0);
+    Col skin = hexc(0xb27b58), shirt = hexc(0x9c302a), pants = hexc(0x344354), shoes = hexc(0xe6e6e0);
     Col hat = hexc(0x1b1b1b), hair = hexc(0x2a1a10), bagCol = hexc(0x3a2a1a);
-    int hat_ = 2;          // 0 none, 1 cap forward, 2 cap backwards, 3 beanie
+    int hat_ = 1;          // 0 none, 1 cap forward, 2 cap backwards, 3 beanie
     float height = 1.f;
     bool bag = false, longSleeves = false, baggy = true;
 };
@@ -3365,8 +4606,73 @@ static V3 ikJoint(V3 a, V3 target, float l1, float l2, V3 hint, V3& end) {
     return a + dn * x + hp * h;
 }
 
+// Near-camera character uses indexed elliptical cross sections. The shared pose and
+// IK still drive it; distant pedestrians retain their original inexpensive silhouette.
+struct GarmentRing { float y, w, d, z; };
+static void garment(MeshBuilder& mb, const M4& xf, std::initializer_list<GarmentRing> rings, Col c, uint8_t mat, bool drape=false, bool face=false,const M4* waist=nullptr) {
+    constexpr int sides=12;
+    static const float X[sides]={0,.5f,.866f,1,.866f,.5f,0,-.5f,-.866f,-1,-.866f,-.5f};
+    static const float Z[sides]={1,.866f,.5f,0,-.5f,-.866f,-1,-.866f,-.5f,0,.5f,.866f};
+    uint32_t first=(uint32_t)mb.v.size();
+    int row=0;
+    for (const auto& k : rings) {
+        const auto& lo=rings.begin()[std::max(0,row-1)];
+        const auto& hi=rings.begin()[std::min((int)rings.size()-1,row+1)];
+        for (int j=0;j<sides;j++) {
+            V3 pos(X[j]*k.w,k.y,k.z+Z[j]*k.d);
+            // The profile tangent supplies the missing vertical normal of a
+            // tapered sleeve, cheek or shoe; fabric folds follow the skeleton.
+            float light=1.f;
+            if(face){
+                float cheek=std::max(0.f,Z[j]);
+                light=.86f+.12f*cheek+(k.y<-.06f?-.08f:0.f);
+            }
+            if(drape){
+                // Off-axis tension creases are attached to the torso. Each
+                // row offsets the lower hem a little differently left/right.
+                float hem=clampf((.11f-k.y)*3.1f,0.f,1.f);
+                float ridge=std::sin(15.f*k.y+X[j]*2.8f)*std::cos(j*1.6f+k.y*3.f);
+                pos.y+=hem*(.018f*X[j]+.010f*Z[j]);
+                pos.z+=hem*.014f*ridge*Z[j];pos.x+=hem*.010f*ridge*X[j];
+                // Sag between the shoulders; gather cotton over the waistband instead of a straight tube.
+                float gather=std::max(0.f,1.f-std::fabs(k.y+.15f)*5.8f);
+                float fold=std::sin(k.y*34.f+X[j]*2.2f-Z[j]*1.4f);
+                pos.x+=X[j]*gather*fold*.013f;pos.z+=Z[j]*gather*fold*.016f;
+                light=.98f+hem*.115f*ridge+gather*fold*.10f;
+            }
+            // Wash at the protruding knee / ankle, tension creases in local fabric coordinates.
+            if(mat==MAT_CLOTH&&!drape&&!face && c.b>c.r && c.b>c.g){
+                float crease=std::sin(k.y*45.f+X[j]*1.9f+Z[j]*1.1f);
+                pos.z+=Z[j]*.0055f*crease;
+                pos.x+=X[j]*.0045f*crease;
+                light=.96f+.092f*crease+.054f*std::max(0.f,Z[j]);
+            }
+            V3 along(X[j]*(hi.w-lo.w),hi.y-lo.y,hi.z-lo.z+Z[j]*(hi.d-lo.d));
+            V3 around(Z[j]*k.w,0,-X[j]*k.d);
+            Col color=(drape||face||light!=1.f)?shade(c,light):c;
+            // Bind fabric coordinates to the mesh and thus to IK animation.
+            if(mat==MAT_DENIM_PLAYER || mat==MAT_COTTON_PLAYER || mat==MAT_DENIM_PELVIS)
+                color=Col((int)(127.5f+127.5f*X[j]),(int)(255.f*clampf((k.y-rings.begin()->y)/std::max(.001f,(rings.end()[-1].y-rings.begin()->y)),0.f,1.f)),(int)(127.5f+127.5f*Z[j]));
+            V3 vertex=xPoint(xf,pos),normal=norm(xDir(xf,cross(around,along)));
+            // Lower hem is bound to the pelvis with a continuous falloff towards the ribcage.
+            if(waist){
+                float weight=clampf((.04f-k.y)*3.1f,0.f,1.f);weight=weight*weight*(3.f-2.f*weight);
+                vertex=lerp3(vertex,xPoint(*waist,pos),weight);
+                normal=norm(lerp3(normal,norm(xDir(*waist,cross(around,along))),weight));
+            }
+            mb.vert(vertex,normal,color,mat);
+            if(row){ uint32_t a=first+(row-1)*sides+j,b=first+(row-1)*sides+(j+1)%sides;
+                mb.idx.insert(mb.idx.end(),{a,b,b+sides,a,b+sides,a+sides}); }
+        }
+        ++row;
+    }
+    for(int j=1;j<sides-1;++j) {
+        uint32_t top=first+(row-1)*sides;
+        mb.idx.insert(mb.idx.end(),{first,first+j+1,first+j,top,top+j,top+j+1});
+    }
+}
 // Draw a figure. M maps character space to world. Pose values are in character space (metres, unscaled).
-static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit& o) {
+static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit& o, bool close = false) {
     float s = o.height;
     auto W = [&](V3 v) { return xPoint(M, v); };
     auto WD = [&](V3 v) { return xDir(M, v); };
@@ -3376,6 +4682,24 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     M4 Rt = mRotY(p.pelvisYaw + p.twist) * mRotZ(p.lean) * mRotX(p.side);
     V3 tUp = xDir(Rt, V3(0, 1, 0)), tLeft = xDir(Rt, V3(0, 0, 1)), tFwd = xDir(Rt, V3(-1, 0, 0));
     float legW = o.baggy ? 0.2f : 0.15f;
+    auto segment=[&](V3 a,V3 b,float w,float d,V3 lateral,Col c,uint8_t mat,float start,float mid,float finish){
+        if(!close){mb.limb(a,b,w,d,lateral,c,mat);return;}
+        V3 dy=b-a; float l=len(dy);
+        if(l<1e-5f)return;
+        V3 y=dy/l, x=lateral-y*dot(y,lateral);
+        if(len(x)<1e-4f)x=cross(y,std::fabs(y.y)<0.9f?V3(0,1,0):V3(1,0,0));
+        x=norm(x); w*=0.5f;d*=0.5f;
+        if((mat==MAT_CLOTH||mat==MAT_DENIM_PLAYER) && l>.34f*s){
+            // Small breaks at the bent knee and ankle interrupt the rigid tube.
+            garment(mb,mBasis(x,y,cross(x,y),a),{{-l*.045f,w*start,d*start,0},
+                {l*.27f,w*mid,d*mid,.009f*s},{l*.66f,w*(mid+.03f),d*mid,-.008f*s},
+                {l*.80f,w*(finish+.11f),d*(finish+.13f),.006f*s},
+                {l*.87f,w*finish,d*finish,-.004f*s},{l*.95f,w*(finish+.08f),d*(finish+.09f),0},
+                {l*1.04f,w*finish,d*finish,0}},c,mat);
+            return;
+        }
+        garment(mb,mBasis(x,y,cross(x,y),a),{{-l*.035f,w*start,d*start,0},{l*.43f,w*mid,d*mid,0},{l*1.035f,w*finish,d*finish,0}},c,mat);
+    };
     // legs
     for (int k = 0; k < 2; k++) {
         float sg = k == 0 ? 1.f : -1.f;
@@ -3385,18 +4709,115 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
         V3 end;
         V3 hint = p.kneeHint + left * (0.25f * sg);
         V3 knee = ikJoint(hip, ankle, 0.44f * s, 0.44f * s, hint, end);
-        mb.limb(W(hip), W(knee), legW * s, legW * s, WD(left), o.pants, MAT_CLOTH);
-        mb.limb(W(knee), W(end), (legW - 0.02f) * s, (legW - 0.02f) * s, WD(left), o.pants, MAT_CLOTH);
+        uint8_t jeanMat=close&&o.pants.r==0x34&&o.pants.g==0x43&&o.pants.b==0x54?MAT_DENIM_PLAYER:MAT_CLOTH;
+        if(jeanMat==MAT_DENIM_PLAYER){
+            // A single continuous bent trouser tube bridges both IK segments.
+            // Cross-section normals at the knee follow the bisector of the two bones.
+            const V3 a=W(hip),b=W(knee),c=W(end),ab=norm(b-a),bc=norm(c-b);
+            const V3 centers[]={a-ab*.04f,lerp3(a,b,.22f),lerp3(a,b,.54f),lerp3(a,b,.79f),b,b+bc*.075f*s,
+                lerp3(b,c,.38f),lerp3(b,c,.68f),lerp3(b,c,.84f),lerp3(b,c,.90f),lerp3(b,c,.96f),c+bc*.045f};
+            const float wide[]={1.21f,1.21f,1.16f,1.09f,1.00f,1.09f,.95f,.97f,1.03f,.83f,.96f,.85f};
+            const float depth[]={1.14f,1.18f,1.08f,1.05f,.94f,.99f,.90f,.93f,.99f,.83f,.90f,.79f};
+            const uint32_t first=(uint32_t)mb.v.size();constexpr int R=12,N=12;
+            for(int i=0;i<R;i++){
+                V3 tangent=norm(centers[std::min(i+1,R-1)]-centers[std::max(i-1,0)]);
+                V3 lateral=norm(WD(left)-tangent*dot(WD(left),tangent));
+                V3 front=cross(lateral,tangent);
+                for(int j=0;j<N;j++){
+                    float a=TAU*j/N,xx=std::sin(a),zz=std::cos(a);
+                    float radius=legW*s*.5f;
+                    float r=1.+.065f*std::sin(i*2.7f+a*2.35f)+.036f*std::cos(i*4.2f-a);
+                    V3 p=centers[i]+(lateral*xx*wide[i]+front*zz*depth[i])*radius*r;
+                    V3 normal=norm(lateral*xx+front*zz);
+                    Col uv((int)(127.5f+127.5f*xx),(int)(255.f*i/(R-1)),(int)(127.5f+127.5f*zz));
+                    mb.vert(p,normal,uv,jeanMat);
+                    if(i){uint32_t prev=first+(i-1)*N+j,q=first+(i-1)*N+(j+1)%N;mb.idx.insert(mb.idx.end(),{prev,q,q+N,prev,q+N,prev+N});}
+                }
+            }
+        }else{
+            segment(W(hip),W(knee),legW*s,legW*s,WD(left),o.pants,jeanMat,1.14f,1.13f,.90f);
+            segment(W(knee),W(end),(legW-.02f)*s,(legW-.02f)*s,WD(left),o.pants,jeanMat,1.02f,.96f,.80f);
+        }
         float fy = k == 0 ? p.footYawL : p.footYawR;
         V3 fdir(-std::cos(fy), 0, std::sin(fy));
         V3 fside = cross(V3(0, 1, 0), fdir);
         V3 fc = end + V3(0, -0.04f * s, 0) + fdir * (0.07f * s);
-        mb.box(mBasis(WD(fside), WD(V3(0, 1, 0)), WD(fdir), W(fc)), V3(0.065f * s, 0.05f * s, 0.155f * s), o.shoes, MAT_CLOTH);
+        M4 F=mBasis(WD(fside),WD(V3(0,1,0)),WD(fdir),W(fc));
+        if(close){
+            M4 U=F*mScale(V3(s,s,s));
+            Col rubber=shade(o.shoes,.68f), canvas=shade(o.shoes,.86f), toe=shade(o.shoes,.94f);
+            // Transverse profiles give the skate shoe a domed toe, low rubber
+            // foxing and a taller heel. All panels and laces ride the foot bone.
+            struct ShoeSection {float z,w,top;};
+            const ShoeSection sections[]={{-.142f,.030f,.033f},{-.125f,.052f,.052f},{-.085f,.059f,.060f},
+                {-.035f,.062f,.061f},{.025f,.066f,.047f},{.064f,.067f,.037f},
+                {.095f,.061f,.029f},{.126f,.050f,.018f},{.144f,.025f,.008f},{.146f,.004f,.003f}};
+            // The broad vulcanized sole has a vertical rubber sidewall. Rounded leather
+            // rises above its edge, rather than inheriting the same wedge as the toes.
+            const float xs[]={-1.f,-1.f,-.94f,-.64f,0,.64f,.94f,1.f,1.f};
+            const float hs[]={0,.32f,.42f,.83f,1.f,.83f,.42f,.32f,0};
+            auto at=[&](int i,int j){auto k=sections[i];return xPoint(U,V3(xs[j]*k.w,-.046f+(k.top+.046f)*hs[j],k.z));};
+            uint32_t firstShoe=(uint32_t)mb.v.size();
+            for(int i=0;i<10;i++)for(int j=0;j<9;j++){
+                V3 dz=at(std::min(i+1,9),j)-at(std::max(i-1,0),j);
+                V3 dx=at(i,std::min(j+1,8))-at(i,std::max(j-1,0));
+                V3 n=norm(cross(dz,dx));
+                bool foxing=j<=1||j>=7;
+                Col c=foxing?shade(rubber,j==0||j==8?.93f:1.04f):(i<2?shade(canvas,.82f):(i>=5?toe:canvas));
+                if(foxing) c=shade(c,.91f+.08f*std::cos(i*.90f));
+                if(!foxing&&i>4&&j>1&&j<7)c=shade(c,.965f+.035f*std::sin(i*2.7f+j*.9f));
+                bool white=o.shoes.r==0xe6&&o.shoes.g==0xe6&&o.shoes.b==0xe0;
+                Col uv((int)(255.f*i/9),(int)(255.f*j/8),foxing?35:222);
+                mb.vert(at(i,j),n,white?uv:c,white?MAT_SNEAKER_PLAYER:(foxing?MAT_PLAIN:MAT_CLOTH));
+                if(i&&j){uint32_t ix=firstShoe+i*9+j;mb.idx.insert(mb.idx.end(),{ix-10,ix-1,ix,ix-10,ix,ix-9});}
+            }
+            for(int i:{0,9})for(int j=0;j<4;j++){
+                Col c=shade(canvas,.78f);
+                mb.quadOut(at(i,j),at(i,8-j),at(i,7-j),at(i,j+1),xDir(U,V3(0,0,i?1.f:-1.f)),c,MAT_CLOTH);
+            }
+            for(int i=0;i<9;i++){
+                mb.quadOut(at(i,0),at(i+1,0),at(i+1,8),at(i,8),xDir(U,V3(0,-1,0)),shade(rubber,.54f),MAT_PLAIN);
+                for(int side:{0,8}){
+                    int sideUpper=side==0?1:7;
+                    V3 A=lerp3(at(i,side),at(i,sideUpper),.78f),B=lerp3(at(i+1,side),at(i+1,sideUpper),.78f);
+                    V3 n=xDir(U,V3(side==0?-1.f:1.f,0,0));
+                    mb.quadOut(A,B,B+V3(0,-.0025f*s,0)+n*.001f,A+V3(0,-.0025f*s,0)+n*.001f,n,shade(rubber,.61f),MAT_PLAIN);
+                }
+            }
+            auto stripe=[&](V3 a,V3 b,float w,float h,Col c){
+                V3 d=norm(b-a),perp=norm(cross(d,V3(0,1,0)))*(w*.5f);
+                V3 lift(0,h*.5f,0);a=a+lift;b=b+lift;
+                mb.quadOut(xPoint(U,a-perp),xPoint(U,b-perp),xPoint(U,b+perp),xPoint(U,a+perp),xDir(U,V3(0,1,0)),c,MAT_CLOTH);
+            };
+            // Dark recessed tongue between two facings; each lace crosses its
+            // counterpart and joins the upper rather than floating over the toe.
+            for(int i=0;i<3;i++){
+                float z=-.027f+i*.022f, h=.069f-i*.0046f;
+                for(int sign:{-1,1}){
+                    stripe(V3(sign*.030f,h-.001f,z),V3(-sign*.028f,h-.005f,z+.017f),.0055f,.0045f,shade(o.shoes,1.00f));
+                    stripe(V3(sign*.038f,h-.012f,z-.005f),V3(sign*.036f,h-.016f,z+.016f),.006f,.004f,shade(canvas,.62f));
+                }
+            }
+            for(int sign:{-1,1}){
+                const V3 A(sign*.055f,.005f,-.110f),B(sign*.061f,-.009f,-.046f),C(sign*.064f,.002f,.044f);
+                stripe(A,B,.006f,.003f,shade(canvas,.72f));stripe(B,C,.006f,.003f,shade(canvas,.72f));
+            }
+        } else mb.box(F,V3(.065f*s,.05f*s,.155f*s),o.shoes,MAT_CLOTH);
     }
-    // hips + torso
-    mb.box(mBasis(WD(left), WD(V3(0, 1, 0)), WD(xDir(Rp, V3(-1, 0, 0))), W(pel)), V3(0.19f * s, 0.1f * s, 0.13f * s), o.pants, MAT_CLOTH);
-    V3 chestC = pel + tUp * (0.3f * s);
-    mb.box(mBasis(WD(tLeft), WD(tUp), WD(tFwd), W(chestC)), V3(0.2f * s, 0.26f * s, 0.125f * s), o.shirt, MAT_CLOTH);
+    M4 hips=mBasis(WD(left),WD(V3(0,1,0)),WD(xDir(Rp,V3(-1,0,0))),W(pel));
+    M4 shirt=mBasis(WD(tLeft),WD(tUp),WD(tFwd),W(pel+tUp*(.3f*s)));
+    if(close){
+        bool jeans=o.pants.r==0x34&&o.pants.g==0x43&&o.pants.b==0x54;
+        garment(mb,hips*mScale(V3(s,s,s)),{{-.103f,.162f,.121f,-.005f},{.015f,.175f,.125f,0},{.075f,.146f,.105f,0}},o.pants,jeans?MAT_DENIM_PELVIS:MAT_CLOTH);
+        M4 S=shirt*mScale(V3(s,s,s));
+        bool cotton=o.shirt.r==0x9c&&o.shirt.g==0x30&&o.shirt.b==0x2a;
+        M4 waist=hips*mTranslate(V3(0,.3f*s,0))*mScale(V3(s,s,s));
+        garment(mb,S,{{-.308f,.228f,.197f,-.005f},{-.283f,.225f,.189f,-.003f},{-.240f,.214f,.174f,-.009f},{-.177f,.195f,.151f,-.012f},{-.114f,.180f,.132f,0},{-.060f,.180f,.132f,.005f},{.06f,.191f,.145f,.014f},{.17f,.207f,.136f,.006f},{.202f,.183f,.123f,.003f},{.244f,.079f,.071f,0}},o.shirt,cotton?MAT_COTTON_PLAYER:MAT_CLOTH,true,false,&waist);
+        garment(mb,S,{{.229f,.091f,.081f,0},{.245f,.080f,.074f,0},{.249f,.073f,.067f,0}},shade(o.shirt,.70f),MAT_CLOTH);
+    }else{
+        mb.box(hips,V3(.19f*s,.1f*s,.13f*s),o.pants,MAT_CLOTH);
+        mb.box(shirt,V3(.2f*s,.26f*s,.125f*s),o.shirt,MAT_CLOTH);
+    }
     V3 neck = pel + tUp * (0.56f * s);
     // head
     M4 Rh = Rt * mRotY(p.headYaw) * mRotZ(p.headPitch);
@@ -3404,10 +4825,39 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     V3 headC = neck + hUp * (0.14f * s);
     mb.limb(W(neck - tUp * 0.02f), W(neck + hUp * 0.06f * s), 0.08f * s, 0.08f * s, WD(tLeft), o.skin, MAT_SKIN);
     M4 HB = mBasis(WD(hLeft), WD(hUp), WD(hFwd), W(headC));
-    mb.box(HB, V3(0.1f * s, 0.12f * s, 0.11f * s), o.skin, MAT_SKIN);
+    if(close){
+        M4 H=HB*mScale(V3(s,s,s));
+        garment(mb,H,{{-.122f,.053f,.070f,.012f},{-.073f,.079f,.092f,.011f},{.027f,.096f,.104f,0},{.098f,.086f,.093f,-.005f}},o.skin,MAT_SKIN,false,true);
+        mb.sphere(H*mTranslate(V3(0,.002f,.104f)),V3(.018f,.024f,.018f),6,4,o.skin,MAT_SKIN);
+        // Hair below the cap at the nape, but leave the face and ears exposed.
+        mb.sphere(H*mTranslate(V3(0,.034f,-.055f)),V3(.092f,.086f,.061f),8,5,o.hair,MAT_CLOTH);
+        // Features follow the curved face instead of a pair of floating black cubes.
+        auto feature=[&](V3 p,V3 r,Col c){mb.sphere(H*mTranslate(p),r,8,4,c,MAT_SKIN);};
+        for(int k:{-1,1}){
+            float q=(float)k;
+            feature(V3(.037f*q,.023f,.089f),V3(.018f,.006f,.009f),hexc(0xc9afa1));
+            feature(V3(.036f*q,.023f,.097f),V3(.006f,.0055f,.003f),hexc(0x413730));
+            feature(V3(.037f*q,.039f,.089f),V3(.023f,.005f,.006f),shade(o.hair,1.30f));
+            feature(V3(.029f*q,-.041f,.097f),V3(.012f,.022f,.005f),shade(o.skin,.94f));
+        }
+        feature(V3(0,-.047f,.104f),V3(.029f,.0047f,.006f),shade(o.skin,.62f));
+        feature(V3(0,-.054f,.104f),V3(.021f,.005f,.006f),shade(o.skin,.90f));
+        for(int side:{-1,1})mb.sphere(H*mTranslate(V3(.093f*side,.010f,-.009f)),V3(.016f,.026f,.017f),6,4,o.skin,MAT_SKIN);
+    } else mb.box(HB, V3(0.1f * s, 0.12f * s, 0.11f * s), o.skin, MAT_SKIN);
+    if(!close) {
     mb.box(HB * mTranslate(V3(0.035f * s, 0.025f * s, 0.112f * s)), V3(0.018f * s, 0.012f * s, 0.004f * s), hexc(0x151515), MAT_PLAIN);
     mb.box(HB * mTranslate(V3(-0.035f * s, 0.025f * s, 0.112f * s)), V3(0.018f * s, 0.012f * s, 0.004f * s), hexc(0x151515), MAT_PLAIN);
-    if (o.hat_ == 0) {
+    }
+    if(close && (o.hat_==1||o.hat_==2)){
+        M4 H=HB*mScale(V3(s,s,s)); float dir=o.hat_==1?1.f:-1.f;
+        garment(mb,H,{{.065f,.101f,.116f,0},{.101f,.104f,.115f,0},{.145f,.079f,.081f,-.005f},{.153f,.031f,.033f,-.008f}},o.hat,MAT_CLOTH);
+        mb.sphere(H*mTranslate(V3(0,.078f,.121f*dir)),V3(.087f,.011f,.093f),8,4,shade(o.hat,.85f),MAT_CLOTH);
+    }else if(close && (o.hat_==0||o.hat_==3)){
+        // A cap of hair/knit follows the skull; a rectangular lid was visible in the chase camera.
+        M4 H=HB*mScale(V3(s,s,s));const bool knit=o.hat_==3;
+        float rise=knit?.027f:0.f;
+        garment(mb,H,{{.065f,.096f,.104f,-.008f},{.104f,.099f,.104f,-.008f},{.139f+rise,.073f,.078f,-.013f},{.154f+rise,.033f,.037f,-.014f}},knit?o.hat:o.hair,MAT_CLOTH);
+    }else if (o.hat_ == 0) {
         mb.box(HB * mTranslate(V3(0, 0.1f * s, -0.01f * s)), V3(0.105f * s, 0.035f * s, 0.115f * s), o.hair, MAT_CLOTH);
     } else if (o.hat_ == 3) {
         mb.box(HB * mTranslate(V3(0, 0.1f * s, -0.005f * s)), V3(0.11f * s, 0.06f * s, 0.12f * s), o.hat, MAT_CLOTH);
@@ -3419,15 +4869,26 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
     // arms
     for (int k = 0; k < 2; k++) {
         float sg = k == 0 ? 1.f : -1.f;
-        V3 sh = neck - tUp * (0.06f * s) + tLeft * (0.22f * sg * s);
+        V3 sh = neck - tUp * ((close?.094f:.06f) * s) + tLeft * ((close?.184f:.22f) * sg * s);
         V3 hand = (k == 0 ? p.handL : p.handR) * s;
         V3 hint = k == 0 ? p.elbowHintL : p.elbowHintR;
         V3 end;
         V3 elbow = ikJoint(sh, hand, 0.29f * s, 0.27f * s, hint, end);
-        mb.limb(W(sh), W(elbow), 0.12f * s, 0.12f * s, WD(tFwd), o.shirt, MAT_CLOTH);
-        mb.limb(W(elbow), W(end), 0.085f * s, 0.085f * s, WD(tFwd), o.longSleeves ? o.shirt : o.skin, o.longSleeves ? MAT_CLOTH : MAT_SKIN);
+        if(close){
+            // A rounded sleeve cap bridges the shoulder and the upper arm.
+            V3 dir=norm(W(elbow)-W(sh)),right=norm(WD(tFwd)-dir*dot(WD(tFwd),dir));
+            float l=len(elbow-sh); M4 A=mBasis(right,dir,cross(right,dir),W(sh));
+            garment(mb,A,{{-.054f*s,.041f*s,.046f*s,0},{-.023f*s,.071f*s,.072f*s,0},{.027f*s,.082f*s,.085f*s,0},{l*.62f,.074f*s,.077f*s,0},{l*.84f,.064f*s,.071f*s,0},{l*.88f,.066f*s,.071f*s,0}},o.shirt,(o.shirt.r==0x9c&&o.shirt.g==0x30&&o.shirt.b==0x2a)?MAT_COTTON_PLAYER:MAT_CLOTH);
+            segment(W(sh+(elbow-sh)*.81f),W(elbow),.085f*s,.085f*s,WD(tFwd),o.longSleeves?o.shirt:o.skin,o.longSleeves?MAT_CLOTH:MAT_SKIN,.98f,1.f,1.f);
+        }else segment(W(sh),W(elbow),.12f*s,.12f*s,WD(tFwd),o.shirt,MAT_CLOTH,1.26f,1.21f,1.05f);
+        segment(W(elbow),W(end),.085f*s,.085f*s,WD(tFwd),o.longSleeves?o.shirt:o.skin,o.longSleeves?MAT_CLOTH:MAT_SKIN,1.02f,1.06f,.72f);
         V3 hd = norm(end - elbow);
-        mb.limb(W(end), W(end + hd * (0.09f * s)), 0.08f * s, 0.05f * s, WD(tFwd), o.skin, MAT_SKIN);
+        if(close){
+            V3 palm=end+hd*(.051f*s), sideways=tFwd-hd*dot(tFwd,hd);
+            if(len(sideways)>.0001f) sideways=norm(sideways);
+            segment(W(end-hd*(.008f*s)),W(palm+hd*(.060f*s)),.066f*s,.047f*s,WD(tFwd),o.skin,MAT_SKIN,.71f,1.10f,.53f);
+            segment(W(palm+sideways*(.021f*s)),W(palm+sideways*(.036f*s)+hd*(.034f*s)),.026f*s,.029f*s,WD(tLeft),shade(o.skin,.94f),MAT_SKIN,1.f,.92f,.61f);
+        }else segment(W(end),W(end+hd*(.09f*s)),.08f*s,.05f*s,WD(tFwd),o.skin,MAT_SKIN,.77f,1.02f,.64f);
     }
     if (o.bag) {
         V3 bc = pel + left * (-0.26f * s) + V3(0, -0.1f * s, 0);
@@ -3437,21 +4898,67 @@ static void drawHuman(MeshBuilder& mb, const M4& M, const Pose& p, const Outfit&
 
 // Skateboard in board space: deck top centre at origin, nose +Z
 static void drawBoard(MeshBuilder& mb, const M4& B) {
-    Col grip = hexc(0x222222), deck = hexc(0xd8402a), truck = hexc(0xb8bcc0), wheel = hexc(0xf0ead8);
-    mb.box(B * mTranslate(V3(0, -0.009f, 0)), V3(0.105f, 0.009f, 0.3f), deck, MAT_PAINTED, 63, &grip);
+    Col ply=hexc(0xb28a5c), truck=hexc(0xa6a7a5), wheel=hexc(0xe0cfa8);
+    // Longitudinal sections roll up at the kicks; the ply edge follows the
+    // same contour as the grip surface instead of three intersecting boxes.
+    const float z[]={-.45f,-.427f,-.366f,-.284f,0,.284f,.366f,.427f,.45f};
+    const float w[]={.026f,.077f,.099f,.104f,.105f,.104f,.099f,.077f,.026f};
+    const float y[]={.040f,.037f,.021f,0,0,0,.021f,.037f,.040f};
+    auto point=[&](int i,int edge,bool top){return xPoint(B,V3(edge*w[i],y[i]+(edge?.005f:0)-(top?0:.014f),z[i]));};
+    for(int i=0;i<8;i++){
+        for(int edge:{-1,1}){
+            auto topVertex=[&](int row,int e){return mb.vert(point(row,e,true),norm(xDir(B,V3(-e*.047f,1.f,-(y[std::min(row+1,8)]-y[std::max(row-1,0)])/(z[std::min(row+1,8)]-z[std::max(row-1,0)])))),
+                Col((int)(127.5f+127.5f*e*w[row]/.105f),(int)(255.f*(z[row]+.45f)/.90f),0),MAT_GRIP);};
+            uint32_t v0=topVertex(i,0),v1=topVertex(i,edge),v2=topVertex(i+1,edge),v3=topVertex(i+1,0);
+            if(edge>0)mb.idx.insert(mb.idx.end(),{v0,v2,v1,v0,v3,v2});else mb.idx.insert(mb.idx.end(),{v0,v1,v2,v0,v2,v3});
+            // Two glue lines reveal the pressed veneers around the entire deck.
+            V3 t0=point(i,edge,true),t1=point(i+1,edge,true),d0=point(i,edge,false),d1=point(i+1,edge,false);
+            V3 out=xDir(B,V3(edge,0,0));
+            for(int l=0;l<5;l++){float q=l*.2f,r=(l+1)*.2f;
+                mb.quadOut(lerp3(t0,d0,q),lerp3(t0,d0,r),lerp3(t1,d1,r),lerp3(t1,d1,q),out,
+                    l%2?shade(ply,.61f):shade(ply,l==0?1.13f:1.04f),MAT_PLAIN);}
+
+        }
+        mb.quadOut(point(i,-1,false),point(i,1,false),point(i+1,1,false),point(i+1,-1,false),xDir(B,V3(0,-1,0)),hexc(0xab4939),MAT_PAINTED);
+    }
+    for(int end:{0,8})mb.quadOut(point(end,-1,true),point(end,1,true),point(end,1,false),point(end,-1,false),xDir(B,V3(0,0,end?1:-1)),ply,MAT_WOOD);
     for (int sg = -1; sg <= 1; sg += 2) {
-        M4 K = B * mTranslate(V3(0, -0.009f, sg * 0.3f)) * mRotX(-sg * 0.33f) * mTranslate(V3(0, 0, sg * 0.075f));
-        mb.box(K, V3(0.1f, 0.009f, 0.078f), deck, MAT_PAINTED, 63, &grip);
-        mb.box(B * mTranslate(V3(0, -0.04f, sg * 0.22f)), V3(0.02f, 0.022f, 0.035f), truck, MAT_METAL);
-        mb.box(B * mTranslate(V3(0, -0.062f, sg * 0.22f)), V3(0.085f, 0.012f, 0.014f), truck, MAT_METAL);
-        for (int sx = -1; sx <= 1; sx += 2)
-            mb.cylinder(B * mTranslate(V3(sx * 0.07f, -0.07f, sg * 0.22f)) * mRotZ(PI / 2), 0.028f, 0.032f, 8, wheel, MAT_PLAIN, true);
+        // Trucks and wheels rotate with the board through flips.
+        float cz=sg*.22f;
+        mb.box(B*mTranslate(V3(0,-.021f,cz)),V3(.035f,.006f,.047f),shade(truck,.58f),MAT_METAL);
+        mb.cylinder(B*mTranslate(V3(0,-.059f,cz+.012f*sg))*mRotX(.27f*sg),.022f,.036f,10,hexc(0x916b51),MAT_PLAIN);
+        mb.box(B*mTranslate(V3(0,-.061f,cz)),V3(.072f,.011f,.013f),shade(truck,.76f),MAT_METAL);
+        for(int side:{-1,1}){
+            // Mirrored wheel axis: both outer faces carry a recessed bearing
+            // and axle nut. The earlier tubes were offset to the same side.
+            M4 W=B*mTranslate(V3(.065f*side,-.068f,cz))*mRotZ(-side*PI*.5f);
+            mb.cylinder(W,.023f,.004f,12,shade(wheel,.82f),MAT_PLAIN,true,.028f);
+            mb.cylinder(W*mTranslate(V3(0,.004f,0)),.028f,.024f,16,shade(wheel,.68f),MAT_PLAIN,false);
+            mb.cylinder(W*mTranslate(V3(0,.028f,0)),.028f,.004f,16,shade(wheel,.93f),MAT_PLAIN,true,.024f);
+            mb.cylinder(W*mTranslate(V3(0,.032f,0)),.013f,.0015f,12,hexc(0x4e5050),MAT_METAL);
+            mb.cylinder(W*mTranslate(V3(0,.0335f,0)),.0075f,.0025f,6,hexc(0x98938a),MAT_METAL);
+            // Flush mounting heads expose a single disk; sidewalls and
+            // bottom caps would be buried in the griptape.
+            for(int end:{-1,1}){
+                uint32_t first=(uint32_t)mb.v.size(); V3 n=xDir(B,V3(0,1,0));
+                for(int j=0;j<6;j++){float a=j*TAU/6;
+                    mb.vert(xPoint(B,V3(.023f*side+.0043f*std::sin(a),.0046f,cz+.031f*end+.0043f*std::cos(a))),n,hexc(0x716e67),MAT_METAL);}
+                for(uint32_t j=1;j<5;j++)mb.idx.insert(mb.idx.end(),{first,first+j,first+j+1});
+            }
+        }
     }
     // stripe on the bottom
     mb.box(B * mTranslate(V3(0, -0.0185f, 0)), V3(0.02f, 0.0005f, 0.26f), hexc(0xf0e8d0), MAT_PLAIN, 8);
 }
 
 static Outfit PLAYER_OUTFIT;
+static V3 rideContact(0,-100,0),rideDir(0,0,1),rideWheel[4];
+static void cacheBoardContact(const M4& B){
+    rideContact=xPoint(B,V3(0,0,0));rideDir=xDir(B,V3(0,0,1));
+    int k=0;
+    for(int end:{-1,1})for(int side:{-1,1})
+      rideWheel[k++]=xPoint(B,V3(.082f*side,-.068f,.22f*end));
+}
 
 // Build the skater's pose + board transform for the current state and draw them.
 static void drawSkater(MeshBuilder& mb, const Player& pl, const Input& in) {
@@ -3467,8 +4974,9 @@ static void drawSkater(MeshBuilder& mb, const Player& pl, const Input& in) {
         p.handL = V3(-0.1f, 1.1f, 0.7f); p.handR = V3(0.1f, 1.05f, -0.7f);
         p.footL = V3(-0.1f, 0.1f, 0.35f); p.footR = V3(0.2f, 0.25f, -0.35f);
         p.headYaw = 0.2f; p.headPitch = 0.3f;
-        drawHuman(mb, M, p, PLAYER_OUTFIT);
+        drawHuman(mb, M, p, PLAYER_OUTFIT, true);
         M4 B = mTranslate(pl.boardPos + V3(0, 0.08f, 0)) * mRotY(pl.yaw + pl.boardAng * 0.5f) * mRotZ(pl.boardAng);
+        cacheBoardContact(B);
         drawBoard(mb, B);
         return;
     }
@@ -3594,8 +5102,9 @@ static void drawSkater(MeshBuilder& mb, const Player& pl, const Input& in) {
         }
     }
     M4 B = R * mTranslate(boardOff) * boardT;
+    cacheBoardContact(B);
     drawBoard(mb, B);
-    drawHuman(mb, R, p, PLAYER_OUTFIT);
+    drawHuman(mb, R, p, PLAYER_OUTFIT, true);
 }
 
 // ----------------------------------------------------------------------------
@@ -3793,7 +5302,9 @@ static void drawNpcs(MeshBuilder& mb, V3 cam) {
             walkPose(p, 0, 0);
             p.handL = V3(-0.3f, 1.2f, 0.5f); p.handR = V3(-0.3f, 1.2f, -0.5f);
         } else walkPose(p, n.phase, n.speed);
-        drawHuman(mb, M, p, n.outfit);
+        // Use the articulated profile for sidewalk neighbours, not every
+        // distant figure in the city. Both levels share the exact same pose.
+        drawHuman(mb, M, p, n.outfit, dot(n.pos-cam,n.pos-cam)<13.f*13.f);
     }
 }
 
@@ -3981,7 +5492,7 @@ struct Particle {
     V3 p, v;
     float life = 1, maxLife = 1, size = 0.1f, grow = 0, drag = 0, grav = 9.8f;
     float r = 1, g = 1, b = 1, a = 1;
-    bool additive = false, water = false;
+    bool additive = false, water = false, vapor = false;
 };
 static std::vector<Particle> parts;
 static Rng prng(2024);
@@ -4045,8 +5556,8 @@ static void updateParticles(float dt, V3 cam) {
                     q.p = e.pos;
                     q.v = V3(std::sin(a) * r, prng.range(5.2f, 6.4f), std::cos(a) * r);
                     q.life = q.maxLife = 2.2f;
-                    q.size = prng.range(0.05f, 0.09f); q.grav = 9.8f;
-                    q.r = 0.82f; q.g = 0.92f; q.b = 1.f; q.a = 0.55f;
+                    q.size = prng.range(0.024f, 0.048f); q.grav = 9.8f;
+                    q.r=.89f;q.g=.95f;q.b=1.f;q.a=.74f;
                     break;
                 }
                 case EM_POOLSPLASH: {
@@ -4055,8 +5566,8 @@ static void updateParticles(float dt, V3 cam) {
                     q.p = e.pos + o * 1.9f;
                     q.v = o * prng.range(0.3f, 0.9f) + V3(0, prng.range(-0.5f, 0.2f), 0);
                     q.life = q.maxLife = 1.2f;
-                    q.size = prng.range(0.04f, 0.07f); q.grav = 9.8f;
-                    q.r = 0.8f; q.g = 0.9f; q.b = 1.f; q.a = 0.5f;
+                    q.size = prng.range(.017f,.039f); q.grav = 9.8f;
+                    q.r=.83f;q.g=.91f;q.b=.96f;q.a=.61f;
                     break;
                 }
                 case EM_HYDRANT: {
@@ -4074,7 +5585,7 @@ static void updateParticles(float dt, V3 cam) {
                     q.v = V3(prng.range(-0.2f, 0.2f) + 0.25f, prng.range(0.7f, 1.3f), prng.range(-0.2f, 0.2f) + 0.1f);
                     q.life = q.maxLife = prng.range(2.5f, 3.5f);
                     q.size = 0.35f; q.grow = 0.55f; q.grav = -0.1f; q.drag = 0.3f;
-                    q.r = q.g = q.b = 0.92f; q.a = 0.2f;
+                    q.r=.81f;q.g=.84f;q.b=.86f;q.a=.17f;q.vapor=true;
                     q.water = false;
                     break;
                 }
@@ -4124,10 +5635,20 @@ static void buildParticleMesh(V3 camRight, V3 camUp) {
         float a = q.a * fade;
         float r = q.r * a, g = q.g * a, b = q.b * a, oa = q.additive ? 0.f : a;
         V3 R = camRight * q.size, U = camUp * q.size;
+        // A projected droplet follows motion blur/stretch of its actual velocity.
+        // Splash behaviour and particle lifetime are unchanged.
+        if(q.water && !q.vapor && q.size<.045f){
+            float vx=dot(q.v,camRight),vy=dot(q.v,camUp),speed=std::sqrt(vx*vx+vy*vy);
+            if(speed>.08f){
+                V3 along=(camRight*vx+camUp*vy)/speed;
+                V3 across=(camRight*(-vy)+camUp*vx)/speed;
+                R=across*q.size*.64f;U=along*q.size*(1.f+std::min(speed,7.f)*.21f);
+            }
+        }
         V3 c[4] = {q.p - R - U, q.p + R - U, q.p + R + U, q.p - R + U};
         float uv[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
         uint32_t base = (uint32_t)(partVerts.size() / 9);
-        for (int k = 0; k < 4; k++) partVerts.insert(partVerts.end(), {c[k].x, c[k].y, c[k].z, uv[k][0], uv[k][1], r, g, b, oa});
+        for (int k = 0; k < 4; k++) partVerts.insert(partVerts.end(), {c[k].x, c[k].y, c[k].z, uv[k][0]+(q.vapor?2.f:0.f), uv[k][1], r, g, b, oa});
         partIdx.insert(partIdx.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
     }
 }
@@ -4767,18 +6288,21 @@ static void drawResults(long long score, long long best, bool newBest, float tim
 // ----------------------------------------------------------------------------
 struct Lighting {
     V3 sunDir = norm(V3(-0.62f, 0.5f, 0.6f));
-    V3 sunCol = V3(1.44f, 1.18f, 0.90f);
-    V3 skyTop = V3(0.30f, 0.48f, 0.76f), skyHorizon = V3(0.86f, 0.79f, 0.70f);
-    V3 groundCol = V3(0.31f, 0.29f, 0.27f), fogCol = V3(0.78f, 0.74f, 0.68f);
-    float fogDensity = 0.0041f;
+    V3 sunCol = V3(1.49f, 1.32f, 1.12f);
+    V3 skyTop = V3(0.26f, 0.49f, 0.79f), skyHorizon = V3(0.74f, 0.83f, 0.91f);
+    V3 groundCol = V3(0.40f, 0.37f, 0.34f), fogCol = V3(0.69f, 0.74f, 0.79f);
+    float fogDensity = 0.0026f;
 };
 static Lighting LIGHT;
 
 struct Renderer {
     GLuint pWorld = 0, pShadow = 0, pSky = 0, pWater = 0, pPart = 0, pHud = 0;
-    GpuMesh staticMesh, dynMesh, waterMesh;
-    GLuint shadowFbo = 0, shadowTex = 0;
-    int shadowRes = 2048;
+    GpuMesh staticMesh, dynMesh, waterMesh, fenceMesh;
+    GLuint pShadowOpaque=0;
+GpuMesh opaqueCasters,complexCasters;
+    GLuint shadowFbo = 0, shadowTex = 0, surfaceGrain = 0, figureMicrotexture = 0;
+    GLuint groundAoTex = 0;
+    int shadowRes = 3072;
     GLuint reflFbo = 0, reflTex = 0, reflDepth = 0;
     int reflW = 0, reflH = 0;
     GLuint partVao = 0, partVbo = 0, partEbo = 0, hudVao = 0, hudVbo = 0, hudEbo = 0, fontTex = 0, emptyVao = 0;
@@ -4790,12 +6314,40 @@ static Renderer RD;
 static GLint U_(GLuint p, const char* n) { return gl.GetUniformLocation(p, n); }
 static void setMat(GLuint p, const char* n, const M4& m) { gl.UniformMatrix4fv(U_(p, n), 1, GL_FALSE, m.m); }
 static void set3(GLuint p, const char* n, V3 v) { gl.Uniform3f(U_(p, n), v.x, v.y, v.z); }
+static GLuint townFields=0;
+static void loadTownFields(){
+    // Packed 4-channel photograph-derived, zero-mean detail. Build all mip levels just once.
+    std::vector<unsigned char> data(128*128*4);
+    for(size_t i=0;i<data.size();i++)data[i]=(unsigned char)((kReviewFields[2*i]-'A')*16+kReviewFields[2*i+1]-'A');
+    glGenTextures(1,&townFields);glBindTexture(GL_TEXTURE_2D,townFields);
+    int level=0;
+    for(int w=128;;w/=2){
+        glTexImage2D(GL_TEXTURE_2D,level++,GL_RGBA8,w,w,0,GL_RGBA,GL_UNSIGNED_BYTE,data.data());
+        if(w==1)break;
+        std::vector<unsigned char> next(w*w);
+        for(int y=0;y<w/2;y++)for(int x=0;x<w/2;x++)for(int c=0;c<4;c++){
+            int i=(y*2*w+x*2)*4+c;
+            next[(y*(w/2)+x)*4+c]=(data[i]+data[i+4]+data[i+4*w]+data[i+4*w+4]+2)/4;
+        }data.swap(next);
+    }
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703); // LINEAR_MIPMAP_LINEAR
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,0x2901);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,0x2901);
+}
 static void setCommon(GLuint p, V3 cam, float time) {
     gl.UseProgram(p);
+    if(p==RD.pSky||p==RD.pWorld){
+        gl.ActiveTexture(GL_TEXTURE0+5);glBindTexture(GL_TEXTURE_2D,townFields);
+        gl.Uniform1i(U_(p,"uReviewFields"),5);gl.ActiveTexture(GL_TEXTURE0);}
     set3(p, "uSunDir", LIGHT.sunDir); set3(p, "uSunCol", LIGHT.sunCol);
     set3(p, "uSkyTop", LIGHT.skyTop); set3(p, "uSkyHorizon", LIGHT.skyHorizon);
     set3(p, "uGroundCol", LIGHT.groundCol); set3(p, "uFogCol", LIGHT.fogCol);
     set3(p, "uCamPos", cam);
+    if(p==RD.pWorld){
+        set3(p,"uRideContact",rideContact);set3(p,"uRideDir",rideDir);
+        set3(p,"uRideWheel[0]",rideWheel[0]);set3(p,"uRideWheel[1]",rideWheel[1]);
+        set3(p,"uRideWheel[2]",rideWheel[2]);set3(p,"uRideWheel[3]",rideWheel[3]);
+    }
     gl.Uniform1f(U_(p, "uTime"), time);
     gl.Uniform1f(U_(p, "uFogDensity"), LIGHT.fogDensity);
 }
@@ -4810,6 +6362,42 @@ static GLuint makeTex(int w, int h, GLenum ifmt, GLenum fmt, GLenum type, GLenum
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     return t;
+}
+
+// Local static contact cache: query the actual collision volumes and their
+// support heights once at level initialization, never hard-code the photographed ledge.
+// R = horizon occlusion, G = local walkable plane in meters / 4.
+static GLuint bakeGroundContact() {
+    constexpr int N=1536; constexpr float origin=-96.f, span=192.f, cell=span/N;
+    std::vector<uint8_t> data(N*N*4,0);
+    for(int z=0;z<N;z++)for(int x=0;x<N;x++){
+        float px=origin+(x+.5f)*cell,pz=origin+(z+.5f)*cell;
+        if(pz<RIVER_EDGE_Z)continue;
+        float y=clampf(world.ground(px,pz,3.8f).h,0.f,3.8f),occ=0.f;
+        for(int id:*world.cell(px,pz)){
+            const Solid& s=world.solids[id];
+            if(s.noGround||s.noWall||s.y0>y+.14f)continue;
+            float lx,lz;s.toLocal(px,pz,lx,lz);
+            float dx=std::max(0.f,std::fabs(lx)-s.hx),dz=std::max(0.f,std::fabs(lz)-s.hz);
+            if(dx==0.f&&dz==0.f)continue;
+            const float distance=std::sqrt(dx*dx+dz*dz);
+            if(distance>.95f)continue;
+            float hy=s.heightLocal(clampf(lx,-s.hx,s.hx),clampf(lz,-s.hz,s.hz))-y;
+            if(hy<.075f)continue;
+            float range=std::min(.95f,.13f+hy*.85f);
+            float amount=std::max(0.f,1.f-distance/range);
+            // Solid angle of a small post is much less than that of a full ledge/wall.
+            float extent=std::max(s.hx,s.hz);
+            float coverage=extent/(extent+distance*.9f+.10f);
+            float horizon=hy/(hy+distance+.065f);
+            occ=std::max(occ,coverage*horizon*std::sqrt(amount));
+        }
+        size_t i=((size_t)z*N+x)*4;
+        data[i]=(uint8_t)(255.f*sat(occ));
+        data[i+1]=(uint8_t)(255.f*y/4.f);
+        data[i+3]=255;
+    }
+    return makeTex(N,N,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,GL_LINEAR,data.data());
 }
 
 static void resizeReflection(int w, int h) {
@@ -4827,13 +6415,29 @@ static void resizeReflection(int w, int h) {
     gl.BindFramebuffer(GL_FRAMEBUFFER, 0);
 }
 
+#include "figure_photo_microtexture.inc"
 static void initRenderer() {
-    RD.pWorld = makeProgram("world", WORLD_VS, fsWithCommon(WORLD_FS_MAIN));
-    RD.pShadow = makeProgram("shadow", SHADOW_VS, SHADOW_FS);
+    std::string worldShader=std::string(CANOPY_MASK_GLSL)+WORLD_FS_MAIN;
+    RD.pWorld = makeProgram("world", WORLD_VS, fsWithCommon(worldShader.c_str()));
+    std::string shadowShader=SHADOW_FS;
+    shadowShader.insert(shadowShader.find("void main()"),CANOPY_MASK_GLSL);
+    RD.pShadow = makeProgram("shadow", SHADOW_VS, shadowShader);
+
+    RD.pShadowOpaque=makeProgram("opaque shadow",SHADOW_VS,SHADOW_OPAQUE_FS);
+    loadTownFields();
     RD.pSky = makeProgram("sky", SKY_VS, fsWithCommon(SKY_FS_MAIN));
     RD.pWater = makeProgram("water", WATER_VS, fsWithCommon(WATER_FS_MAIN));
     RD.pPart = makeProgram("particles", PART_VS, fsWithCommon(PART_FS_MAIN));
     RD.pHud = makeProgram("hud", HUD_VS, HUD_FS);
+    // 128x128 periodic material microstructure. Texture channels are independent.
+    static const unsigned char grains[]={
+#include "surface_grain_rgba.inc"
+    };
+    RD.surfaceGrain=makeTex(128,128,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,GL_LINEAR,grains);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,0x2901); // GL_REPEAT
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,0x2901);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703); // GL_LINEAR_MIPMAP_LINEAR
+    gl.GenerateMipmap(GL_TEXTURE_2D);
     // shadow map
     RD.shadowTex = makeTex(RD.shadowRes, RD.shadowRes, GL_DEPTH_COMPONENT24, GL_DEPTH_COMPONENT, GL_UNSIGNED_INT, GL_LINEAR, nullptr);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_COMPARE_MODE, GL_COMPARE_REF_TO_TEXTURE);
@@ -4856,6 +6460,10 @@ static void initRenderer() {
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     std::vector<uint8_t> atlas = buildFontAtlas();
     RD.fontTex = makeTex(128, 48, GL_R8, GL_RED, GL_UNSIGNED_BYTE, GL_NEAREST, atlas.data());
+    RD.figureMicrotexture=makeTex(128,128,GL_RGBA8,GL_RGBA,GL_UNSIGNED_BYTE,GL_LINEAR,FIGURE_PHOTO_MICROTEXTURE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,0x2901); // GL_REPEAT
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,0x2901);
+    gl.GenerateMipmap(GL_TEXTURE_2D);glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,0x2703); // GL_LINEAR_MIPMAP_LINEAR
     // particle + hud vertex arrays
     auto mkVao = [](GLuint& vao, GLuint& vbo, GLuint& ebo, const int* sizes, int n) {
         gl.GenVertexArrays(1, &vao); gl.GenBuffers(1, &vbo); gl.GenBuffers(1, &ebo);
@@ -4897,14 +6505,261 @@ static M4 lightMatrix(V3 focus) {
     V3 eye = focus + LIGHT.sunDir * 150.f;
     M4 view = mLookAt(eye, focus, V3(0, 1, 0));
     // snap to shadow texels to avoid shimmering
-    V3 ls = xPoint(view, focus);
+    // Snap a fixed world point, not focus (which maps to zero XY by construction).
+    V3 ls = xPoint(view, V3(0,0,0));
     float texel = 2 * R / RD.shadowRes;
     V3 snapped(std::floor(ls.x / texel) * texel, std::floor(ls.y / texel) * texel, ls.z);
     view = mTranslate(V3(snapped.x - ls.x, snapped.y - ls.y, 0)) * view;
     return mOrtho(-R, R, -R, R, 1.f, 330.f) * view;
 }
 
-static void drawSceneGeometry(const M4& vp, const M4& lightVP, V3 camPos, float time, bool clip) {
+// Clip the camera frustum volume to the light frustum. Every point that can
+// sample the shadow texture is contained in the resulting 2D light-space
+// bounds. Crop the raster workload only, leaving shadow resolution unchanged.
+static bool shadowReceiverRect(const M4& vp,const M4& light,int size,int* rect){
+    struct H {float a[4];};
+    auto p=[](const M4& m,H a){H b{};for(int k=0;k<4;k++)for(int j=0;j<4;j++)b.a[k]+=m.m[j*4+k]*a.a[j];return b;};
+    M4 toCamera=vp*mInverse(light),toLight=light*mInverse(vp);
+    const int faces[6][4]={{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
+    float mn[]={1.f,1.f},mx[]={-1.f,-1.f};bool found=false;
+    // Find intersection vertices by clipping both convex frusta polyhedra.
+    for(int pass=0;pass<2;pass++){
+      for(auto& face:faces){H a[20],b[20];int n=4;
+        for(int i=0;i<4;i++){int j=face[i];a[i]={{j&1?1.f:-1.f,j&2?1.f:-1.f,j&4?1.f:-1.f,1.f}};
+          if(pass)a[i]=p(toLight,a[i]);}
+        for(int plane=0;plane<6&&n;plane++){
+          int axis=plane/2;float sign=plane%2?1.f:-1.f;
+          auto d=[&](H q){H r=pass?q:p(toCamera,q);return r.a[3]+sign*r.a[axis];};
+          int m=0;for(int i=0;i<n;i++){H x=a[i],y=a[(i+1)%n];float dx=d(x),dy=d(y);
+            if(dx>=0)b[m++]=x;
+            if((dx<0)!=(dy<0)){float t=dx/(dx-dy);H q{};for(int k=0;k<4;k++)q.a[k]=x.a[k]+t*(y.a[k]-x.a[k]);b[m++]=q;}
+          }n=m;for(int i=0;i<n;i++)a[i]=b[i];
+        }
+        for(int i=0;i<n;i++){if(a[i].a[3]<.000001f)continue;found=true;for(int k=0;k<2;k++){
+           float q=a[i].a[k]/a[i].a[3];mn[k]=std::min(mn[k],q);mx[k]=std::max(mx[k],q);}}
+      }
+    }
+    if(!found)return false;
+    for(int k=0;k<2;k++){
+      int lo=std::max(0,(int)floor((mn[k]*.5f+.5f)*size)-8);
+      int hi=std::min(size,(int)ceil((mx[k]*.5f+.5f)*size)+8);
+      rect[k]=lo;rect[k+2]=hi-lo;
+    }
+    return rect[2]>0&&rect[3]>0;
+}
+
+// Exact depth blits between same-resolution tiles and the moving shadow target.
+// Quantize only the directional depth origin. Before changing it, conservatively
+// verify that no static or dynamic caster can intersect either altered clipping
+// slab. A failed test uses the previous exact raster path for that frame.
+// Preproject immutable triangles once in the fixed directional basis. AABB
+// blocks reject the majority; possible altered near/far intersections are
+// tested against the actual triangle clipped by the current light rectangle.
+struct CachedLightTriangle{V3 p[3];};
+struct CachedLightBlock{V3 lo,hi;size_t first,last;};
+static std::vector<CachedLightTriangle> cachedGuardTris;
+static std::vector<CachedLightBlock> cachedGuardBlocks;
+static M4 fixedLightBasis(){
+    static const M4 v=mOrtho(-52.f,52.f,-52.f,52.f,1.f,330.f)*mLookAt(LIGHT.sunDir*150.f,V3(),V3(0,1,0));return v;
+}
+static void buildCachedGuard(const MeshBuilder& b){
+    M4 basis=fixedLightBasis();basis.m[12]=basis.m[13]=basis.m[14]=0;
+    // Reserve the cumulative total before appending FM then SM. Reserving
+    // only the new source count forced vector growth after the first mesh.
+    cachedGuardTris.reserve(cachedGuardTris.size()+b.idx.size()/3);
+    cachedGuardBlocks.reserve(cachedGuardBlocks.size()+(b.idx.size()+383)/384);
+    for(size_t start=0;start<b.idx.size();start+=384){
+        CachedLightBlock q{V3(1e30f,1e30f,1e30f),V3(-1e30f,-1e30f,-1e30f),cachedGuardTris.size(),0};
+        size_t end=std::min(start+384,b.idx.size());
+        for(size_t i=start;i<end;i+=3){
+            CachedLightTriangle t;
+            for(int j=0;j<3;j++){const float* p=b.v[b.idx[i+j]].p;t.p[j]=xPoint(basis,V3(p[0],p[1],p[2]));
+                V3 x=t.p[j];q.lo.x=std::min(q.lo.x,x.x);q.lo.y=std::min(q.lo.y,x.y);q.lo.z=std::min(q.lo.z,x.z);
+                q.hi.x=std::max(q.hi.x,x.x);q.hi.y=std::max(q.hi.y,x.y);q.hi.z=std::max(q.hi.z,x.z);}
+            cachedGuardTris.push_back(t);
+        }
+        q.last=cachedGuardTris.size();cachedGuardBlocks.push_back(q);
+    }
+}
+static bool shadowCacheFailed=false;
+static bool cachePlatformAllowed(){
+    if(webMobileMode||shadowCacheFailed)return false;
+    if(!gl.BlitFramebuffer){static bool said=false;if(!said){said=true;fprintf(stderr,"Optional static shadow cache disabled: depth blit unavailable.\n");}return false;}
+#ifdef __EMSCRIPTEN__
+    static bool lowMem=EM_ASM_INT({return (((typeof navigator!=='undefined')&&navigator.deviceMemory&&navigator.deviceMemory<4)||((typeof matchMedia==='function')&&matchMedia('(pointer:coarse)').matches))?1:0;})!=0;
+    if(lowMem)return false;
+#endif
+    return true;
+}
+static bool prepareCachedLight(M4& light,const MeshBuilder& dynamic,int& bin){
+    // Mobile/low-memory browsers keep the exact standard shadow path and never
+    // allocate the large optional attachment; quality is unchanged.
+    if(!cachePlatformAllowed()||cachedGuardTris.empty())return false;
+    const float old=light.m[14];bin=(int)std::lround(old*32.f);float b=bin*.03125f;
+    float starts[2]={std::min(-1.f-old,-1.f-b)-.0002f,std::min(1.f-old,1.f-b)-.0002f};
+    float ends[2]={std::max(-1.f-old,-1.f-b)+.0002f,std::max(1.f-old,1.f-b)+.0002f};
+    float xmin=-1.003f-light.m[12],xmax=1.003f-light.m[12],ymin=-1.003f-light.m[13],ymax=1.003f-light.m[13];
+    auto intersects=[&](float lo,float hi){for(int i=0;i<2;i++)if(hi>=starts[i]&&lo<=ends[i])return true;return false;};
+    auto suspect=[&](const CachedLightTriangle& t){
+        V3 lo(1e30f,1e30f,1e30f),hi(-1e30f,-1e30f,-1e30f);
+        for(V3 x:t.p){lo.x=std::min(lo.x,x.x);lo.y=std::min(lo.y,x.y);lo.z=std::min(lo.z,x.z);hi.x=std::max(hi.x,x.x);hi.y=std::max(hi.y,x.y);hi.z=std::max(hi.z,x.z);}
+        if(lo.x>xmax||hi.x<xmin||lo.y>ymax||hi.y<ymin||!intersects(lo.z,hi.z))return false;
+        V3 a[12],out[12];int n=3;for(int j=0;j<3;j++)a[j]=t.p[j];
+        // Clip the actual triangle to the two light axes, then check its
+        // exact remaining depth extent. Large ground planes no longer
+        // force fallback merely because their distant AABB crosses a slab.
+        for(int p=0;p<4&&n;p++){
+            auto d=[&](V3 x){return p==0?x.x-xmin:p==1?xmax-x.x:p==2?x.y-ymin:ymax-x.y;};
+            int m=0;for(int i=0;i<n;i++){V3 x=a[i],y=a[(i+1)%n];float dx=d(x),dy=d(y);
+                if(dx>=0)out[m++]=x;if((dx<0)!=(dy<0))out[m++]=x+(y-x)*(dx/(dx-dy));}
+            n=m;for(int j=0;j<n;j++)a[j]=out[j];
+        }
+        if(!n)return false;float low=1e30f,high=-1e30f;for(int i=0;i<n;i++){low=std::min(low,a[i].z);high=std::max(high,a[i].z);}
+        return intersects(low,high);
+    };
+    for(auto& q:cachedGuardBlocks){
+        if(q.lo.x>xmax||q.hi.x<xmin||q.lo.y>ymax||q.hi.y<ymin||!intersects(q.lo.z,q.hi.z))continue;
+        for(size_t i=q.first;i<q.last;i++)if(suspect(cachedGuardTris[i]))return false;
+    }
+    M4 stable=fixedLightBasis();stable.m[12]=stable.m[13]=stable.m[14]=0;
+    for(size_t i=0;i<dynamic.idx.size();i+=3){
+        CachedLightTriangle t;for(int j=0;j<3;j++){const float* p=dynamic.v[dynamic.idx[i+j]].p;t.p[j]=xPoint(stable,V3(p[0],p[1],p[2]));}
+        if(suspect(t))return false;
+    }
+    for(int col=0;col<3;col++)for(int row=0;row<3;row++)light.m[col*4+row]=stable.m[col*4+row];
+    light.m[14]=b;return true;
+}
+// Scroll the static map by integer texels, rasterizing only newly exposed
+// strips. Two static maps ping-pong; the composited map still receives every
+// dynamic caster each frame. The projection guard decides when reuse is valid.
+// Single additional static depth target. RD.shadowFbo doubles as the
+// temporary scroll destination; copy its static-only result back before
+// submitting dynamic casters. Same depth precision/resolution, half the
+// additional texture memory of two cached maps.
+static GLuint scrollTex=0,scrollFbo=0;
+static int previousLeft=0,previousBottom=0,previousBin=0,previousSize=0;
+static bool scrollValid=false,scrollCopyChecked=false,scrollOverlapChecked=false;
+static void releaseStaticDepthCache(){
+    if(scrollTex){if(scrollFbo){gl.BindFramebuffer(GL_FRAMEBUFFER,scrollFbo);gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,0,0);}
+        glDeleteTextures(1,&scrollTex);scrollTex=0;gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);}
+    scrollValid=false;scrollCopyChecked=false;scrollOverlapChecked=false;previousSize=0;
+}
+static void cachedDepth(const M4& light,int bin){
+    int R=RD.shadowRes;
+    if(previousSize!=R){
+        releaseStaticDepthCache();
+        if(!shadowCacheFailed){
+            // The ordinary shadow target already exists; if the optional
+            // allocation fails, leave it untouched and continue normally.
+            scrollTex=makeTex(R,R,GL_DEPTH_COMPONENT24,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,GL_NEAREST,nullptr);
+            GLenum allocError=glGetError();
+            if(!scrollFbo)gl.GenFramebuffers(1,&scrollFbo);
+            gl.BindFramebuffer(GL_FRAMEBUFFER,scrollFbo);
+            gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,scrollTex,0);
+#ifdef __EMSCRIPTEN__
+            const GLenum none=GL_NONE;glDrawBuffers(1,&none);
+#else
+            glDrawBuffer(GL_NONE);
+#endif
+            glReadBuffer(GL_NONE);
+            GLenum status=gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
+            GLenum setupError=glGetError();
+            if(!scrollTex||allocError!=GL_NO_ERROR||setupError!=GL_NO_ERROR||status!=GL_FRAMEBUFFER_COMPLETE){
+                shadowCacheFailed=true;releaseStaticDepthCache();
+                fprintf(stderr,"Optional static shadow cache disabled: resource allocation unavailable.\n");
+            }else {previousSize=R;printf("Static shadow cache active: one %d x %d depth attachment.\n",R,R);}
+        }
+    }
+    int left=-(int)std::lround((light.m[12]+1.f)*R*.5f),bottom=-(int)std::lround((light.m[13]+1.f)*R*.5f);
+    int dx=left-previousLeft,dy=bottom-previousBottom;
+    bool overlap=scrollValid&&previousBin==bin&&std::abs(dx)<R&&std::abs(dy)<R;
+    if(benchWork.enabled){if(overlap)++benchWork.cacheReuse;else ++benchWork.cacheMiss;}
+    if(overlap){static bool reported=false;if(!reported){reported=true;printf("Static shadow cache reuse confirmed.\n");}}
+    glDisable(GL_SCISSOR_TEST);gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);
+    auto draw=[&](int x,int y,int w,int h){
+        if(w<=0||h<=0)return;glViewport(0,0,R,R);glEnable(GL_SCISSOR_TEST);glScissor(x,y,w,h);glClear(GL_DEPTH_BUFFER_BIT);
+        // The shader retains the full original shadow projection. Use the
+        // 4-pixel expanded exposed-strip projection solely for conservative
+        // CPU range rejection. Preserve exact GPU viewport/scissor/depth/order.
+        int x0=std::max(0,x-4),y0=std::max(0,y-4),x1=std::min(R,x+w+4),y1=std::min(R,y+h+4);
+        M4 cull=light;
+        for(int k=0;k<4;k++){
+            cull.m[4*k+0]=(R*light.m[4*k+0]+(R-x0-x1)*light.m[4*k+3])/(x1-x0);
+            cull.m[4*k+1]=(R*light.m[4*k+1]+(R-y0-y1)*light.m[4*k+3])/(y1-y0);
+        }
+        gl.UseProgram(RD.pShadowOpaque);setMat(RD.pShadowOpaque,"uLightVP",light);
+        benchWork.fastShadow=true;opaqueRanges.draw(RD.opaqueCasters,cull);benchWork.fastShadow=false;
+        gl.UseProgram(RD.pShadow);setMat(RD.pShadow,"uLightVP",light);complexRanges.draw(RD.complexCasters,cull);
+        glDisable(GL_SCISSOR_TEST);
+    };
+    if(shadowCacheFailed||!scrollTex){
+        draw(0,0,R,R);glViewport(0,0,R,R);return;
+    }
+    if(overlap){
+        int srcX=std::max(0,dx),srcY=std::max(0,dy),dstX=std::max(0,-dx),dstY=std::max(0,-dy);
+        int w=R-std::abs(dx),h=R-std::abs(dy);
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,scrollFbo);gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,RD.shadowFbo);
+        gl.BlitFramebuffer(srcX,srcY,srcX+w,srcY+h,dstX,dstY,dstX+w,dstY+h,GL_DEPTH_BUFFER_BIT,GL_NEAREST);
+        if(!scrollOverlapChecked){scrollOverlapChecked=true;if(glGetError()!=GL_NO_ERROR){
+            shadowCacheFailed=true;releaseStaticDepthCache();gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);draw(0,0,R,R);return;}}
+        gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);
+        if(dx>0)draw(w,0,dx,R);else if(dx<0)draw(0,0,-dx,R);
+        if(dy>0)draw(dstX,h,w,dy);else if(dy<0)draw(dstX,0,w,-dy);
+    }else draw(0,0,R,R);
+    if(!overlap||dx!=0||dy!=0){
+        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,RD.shadowFbo);gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,scrollFbo);
+        gl.BlitFramebuffer(0,0,R,R,0,0,R,R,GL_DEPTH_BUFFER_BIT,GL_NEAREST);
+        if(!scrollCopyChecked){scrollCopyChecked=true;if(glGetError()!=GL_NO_ERROR){
+            shadowCacheFailed=true;releaseStaticDepthCache();gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);return;}}
+        scrollValid=true;previousBin=bin;previousLeft=left;previousBottom=bottom;
+    }
+    gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);glViewport(0,0,R,R);
+}
+// Conservative crop in the original reflection viewport, not a resolution change.
+// Clip all box faces in homogeneous clip space; the vertical envelope contains
+// every wave-displaced river triangle. Sampling warp is padded on both sides.
+static bool riverScreenRect(const M4& vp,int w,int h,int* rect){
+    struct H {float a[4];};
+    auto p=[&](float x,float y,float z){H t{};for(int k=0;k<4;k++)t.a[k]=vp.m[k]*x+vp.m[4+k]*y+vp.m[8+k]*z+vp.m[12+k];return t;};
+    auto full=[&](){rect[0]=rect[1]=0;rect[2]=w;rect[3]=h;return true;};
+    const M4 inv=mInverse(vp);
+    for(int i=0;i<8;i++){
+        double x=i&1?1.:-1.,y=i&2?1.:-1.,z=i&4?1.:-1.;double q[4];
+        for(int k=0;k<4;k++)q[k]=inv.m[k]*x+inv.m[4+k]*y+inv.m[8+k]*z+inv.m[12+k];
+        if(!std::isfinite(q[3])||std::fabs(q[3])<1e-6)return full();
+        for(int k=0;k<3;k++)q[k]/=q[3];
+        if(!std::isfinite(q[0])||!std::isfinite(q[1])||!std::isfinite(q[2]))return full();
+        // Generous extra world-space guard for inverse floating precision.
+        if(q[0]>=-702.&&q[0]<=702.&&q[1]>=WATER_LEVEL-.31&&q[1]<=WATER_LEVEL+.31&&q[2]>=-902.&&q[2]<=RIVER_EDGE_Z+2.)return full();
+    }
+    H v[8];for(int i=0;i<8;i++)v[i]=p(i&1?700.f:-700.f,WATER_LEVEL+(i&2?.201f:-.201f),i&4?RIVER_EDGE_Z:-900.f);
+    float mn[2]={1.f,1.f},mx[2]={-1.f,-1.f};bool found=false;
+    const int faces[6][4]={{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
+    for(auto& face:faces){
+        H a[20],b[20];int n=4;for(int i=0;i<4;i++)a[i]=v[face[i]];
+        for(int plane=0;plane<6&&n;plane++){
+            int axis=plane/2;float sign=plane%2?1.f:-1.f;
+            auto d=[&](H q){return q.a[3]+sign*q.a[axis];};
+            int m=0;for(int k=0;k<n;k++){H x=a[k],y=a[(k+1)%n];float dx=d(x),dy=d(y);
+                if(dx>=0)b[m++]=x;
+                if((dx<0)!=(dy<0)){float t=dx/(dx-dy);H q{};for(int k=0;k<4;k++)q.a[k]=x.a[k]+t*(y.a[k]-x.a[k]);b[m++]=q;}
+            }n=m;for(int k=0;k<n;k++)a[k]=b[k];
+        }
+        for(int i=0;i<n;i++){if(a[i].a[3]<.0001f)continue;found=true;for(int k=0;k<2;k++){float q=a[i].a[k]/a[i].a[3];mn[k]=std::min(mn[k],q);mx[k]=std::max(mx[k],q);}}
+    }
+    if(!found){rect[0]=rect[1]=0;rect[2]=w;rect[3]=h;return true;}
+    int dims[]={w,h};for(int k=0;k<2;k++){
+        // Water shader offsets normalized reflection sample by at most .035
+        // and the bilinear filter needs surrounding texels.
+        int pad=2+(int)std::ceil(.035f*dims[k]);
+        int lo=std::max(0,(int)std::floor((mn[k]*.5f+.5f)*dims[k])-pad);
+        int hi=std::min(dims[k],(int)std::ceil((mx[k]*.5f+.5f)*dims[k])+pad);
+        rect[k]=lo;rect[k+2]=hi-lo;
+    }
+    if(rect[2]<=0||rect[3]<=0)return full();return true;
+}
+
+static void drawSceneGeometry(const M4& vp, const M4& lightVP, V3 camPos, float time, bool clip,const M4* proofCull=nullptr) {
     // sky
     glDisable(GL_DEPTH_TEST);
     glDepthMask(GL_FALSE);
@@ -4922,10 +6777,22 @@ static void drawSceneGeometry(const M4& vp, const M4& lightVP, V3 camPos, float 
     else gl.Uniform4f(U_(RD.pWorld, "uClip"), 0, 0, 0, 1);
     gl.ActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, RD.shadowTex);
+    gl.ActiveTexture(GL_TEXTURE0+4);glBindTexture(GL_TEXTURE_2D,RD.figureMicrotexture);
+    gl.Uniform1i(U_(RD.pWorld,"uFigureMicrotexture"),4);gl.ActiveTexture(GL_TEXTURE0);
     gl.Uniform1i(U_(RD.pWorld, "uShadow"), 0);
+    gl.ActiveTexture(GL_TEXTURE0+3);glBindTexture(GL_TEXTURE_2D,RD.surfaceGrain);
+    gl.Uniform1i(U_(RD.pWorld,"uSurfaceGrain"),3);gl.ActiveTexture(GL_TEXTURE0);
     gl.Uniform1f(U_(RD.pWorld, "uShadowTexel"), 1.f / RD.shadowRes);
-    RD.staticMesh.draw();
+    gl.ActiveTexture(GL_TEXTURE0+1);glBindTexture(GL_TEXTURE_2D,RD.groundAoTex);
+    gl.Uniform1i(U_(RD.pWorld,"uGroundAO"),1);
+    gl.ActiveTexture(GL_TEXTURE0);
+    staticRanges.draw(RD.staticMesh,proofCull?*proofCull:vp);
     RD.dynMesh.draw();
+    // Analytical coverage is blended in linear surface order after opaque depth.
+    // The true apertures never occlude underlying actors; at subpixel scale average
+    // wire opacity remains constant instead of dithering to random white dots.
+    glEnable(GL_BLEND);glBlendFunc(GL_SRC_ALPHA,GL_ONE_MINUS_SRC_ALPHA);
+    glDepthMask(GL_FALSE);RD.fenceMesh.draw();glDepthMask(GL_TRUE);glDisable(GL_BLEND);
     (void)clip;
 }
 
@@ -5054,6 +6921,11 @@ int main(int argc, char** argv) {
     int winW = 1280, winH = 720;
     std::string shotPath;
     int shotFrames = 0;
+    int benchWarm = -1;
+    std::vector<double> benchMs;
+    bool fixedView = false, followShotSubject = false;
+    V3 fixedEye, fixedTarget;
+    float fixedFov = 48.f;
     std::vector<KeySpan> script;
     bool startPlaying = false, startTitle = true;
     V3 startPos = SPAWN_POS;
@@ -5067,6 +6939,12 @@ int main(int argc, char** argv) {
         else if (a == "--mute") mute = true;
         else if (a == "--res") { std::string r = next(); sscanf(r.c_str(), "%dx%d", &winW, &winH); }
         else if (a == "--shot") shotPath = next();
+        else if (a == "--follow-view") followShotSubject=true;
+        else if (a == "--view") {
+            std::string v=next();
+            fixedView=sscanf(v.c_str(),"%f,%f,%f,%f,%f,%f,%f",&fixedEye.x,&fixedEye.y,&fixedEye.z,&fixedTarget.x,&fixedTarget.y,&fixedTarget.z,&fixedFov)==7;
+        }
+        else if (a == "--bench-warmup") benchWarm=std::max(0,atoi(next().c_str()));
         else if (a == "--frames") shotFrames = atoi(next().c_str());
         else if (a == "--play") { startPlaying = true; startTitle = false; }
         else if (a == "--nohud") hideHud = true;
@@ -5094,6 +6972,10 @@ int main(int argc, char** argv) {
         }
     }
     bool shotMode = !shotPath.empty();
+    // Synchronize only explicitly requested benchmark shots, never ordinary play.
+    if(!shotMode)benchWarm=-1;
+    using FinishFn=void (APIENTRY*)();
+    FinishFn benchFinish=nullptr;
     if (shotMode) mute = true;
 
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO | SDL_INIT_EVENTS) != 0) {
@@ -5135,6 +7017,13 @@ int main(int argc, char** argv) {
     webWindow = win;
 #endif
     if (!gl.load()) { fprintf(stderr, "Required OpenGL functions are missing.\n"); return 1; }
+    if(benchWarm>=0){
+        benchFinish=(FinishFn)SDL_GL_GetProcAddress("glFinish");
+        if(!benchFinish){fprintf(stderr,"Benchmark requires a GPU completion fence.\n");return 2;}
+        using GetStr=const unsigned char* (APIENTRY*)(unsigned);
+        auto getStr=(GetStr)SDL_GL_GetProcAddress("glGetString");
+        if(getStr)printf("BENCH_RENDERER %s\n",(const char*)getStr(0x1F01));
+    }
 #ifndef __EMSCRIPTEN__
     SDL_GL_SetSwapInterval(shotMode ? 0 : 1);
     glEnable(GL_MULTISAMPLE);
@@ -5150,8 +7039,24 @@ int main(int argc, char** argv) {
     }
 #endif
     buildLevel();
+    RD.groundAoTex=bakeGroundContact();
+    staticRanges.build(SM,256);
+    {
+        MeshBuilder opaqueDepth,complexDepth;opaqueDepth.v=SM.v;complexDepth.v=SM.v;
+        for(size_t i=0;i<SM.idx.size();i+=3){
+            const Vtx& v=SM.v[SM.idx[i+2]];
+            auto& dst=(v.c[3]==10 || v.c[3]==11 || v.c[3]==7)?complexDepth:opaqueDepth;
+            dst.idx.insert(dst.idx.end(),SM.idx.begin()+i,SM.idx.begin()+i+3);
+        }
+        opaqueRanges.build(opaqueDepth,64);complexRanges.build(complexDepth,64);
+        RD.opaqueCasters.upload(opaqueDepth,false);RD.complexCasters.upload(complexDepth,false);
+    }
     RD.staticMesh.upload(SM, false);
     RD.waterMesh.upload(WM, false);
+    if(cachePlatformAllowed())buildCachedGuard(FM);
+    RD.fenceMesh.upload(FM, false);FM.clear();FM.v.shrink_to_fit();FM.idx.shrink_to_fit();
+    if(cachePlatformAllowed())buildCachedGuard(SM);
+    if(benchWarm>=0)printf("BENCH_GUARD triangles=%zu tri_size_bytes=%zu tri_capacity_bytes=%zu blocks=%zu block_size_bytes=%zu block_capacity_bytes=%zu\n",cachedGuardTris.size(),cachedGuardTris.size()*sizeof(CachedLightTriangle),cachedGuardTris.capacity()*sizeof(CachedLightTriangle),cachedGuardBlocks.size(),cachedGuardBlocks.size()*sizeof(CachedLightBlock),cachedGuardBlocks.capacity()*sizeof(CachedLightBlock));
     size_t staticTris = SM.idx.size() / 3;
     SM.clear(); SM.v.shrink_to_fit(); SM.idx.shrink_to_fit();
     initNpcs();
@@ -5191,6 +7096,7 @@ int main(int argc, char** argv) {
 
     while (running) {
         Uint64 now = SDL_GetPerformanceCounter();
+        benchWork.enabled=benchFinish&&frame>=benchWarm;
         float frameDt = (float)((now - prevCounter) / (double)SDL_GetPerformanceFrequency());
         prevCounter = now;
         if (shotMode) frameDt = 1.f / 60.f;
@@ -5329,6 +7235,7 @@ int main(int argc, char** argv) {
         } else if (mode == GM_PLAY || shotMode) {
             updateCamera(frameDt, P, visualPlayerPos);
         }
+        if (fixedView && shotMode) { V3 shift=followShotSubject?visualPlayerPos-V3(3,0,22):V3(); cam.pos=fixedEye+shift; cam.look=fixedTarget+shift; cam.fov=fixedFov; }
         {   // water ambience from nearby fountains/hydrants
             float w = 0;
             for (auto& em : emitters) if (em.kind == EM_FOUNTAIN || em.kind == EM_HYDRANT) w = std::max(w, 1.f - len(em.pos - P.pos) / 22.f);
@@ -5360,36 +7267,78 @@ int main(int argc, char** argv) {
         drawTraffic(DM, cam.pos);
         drawSignals(DM);
         drawLetters(DM, P, time);
+        if(benchWork.enabled)benchWork.dynamicVertices+=DM.v.size();
         RD.dynMesh.upload(DM, true);
 
         V3 focus = mode == GM_TITLE ? V3(14, 0, -26) : visualPlayerPos;
         M4 lightVP = lightMatrix(focus + camFwd * 20.f);
+        benchWork.pass=0;if(benchWork.enabled){benchWork.shadowPixels+=(uint64_t)RD.shadowRes*RD.shadowRes;benchWork.shadowClearPixels+=(uint64_t)RD.shadowRes*RD.shadowRes;}
+        bool refl = cam.pos.z < 25.f || camFwd.z < -0.3f;
+        // River kind zero alone samples the planar target. Include the
+        // full shader-displaced wave envelope, so no visible water loses reflection.
+        if(refl){V3 center(0,WATER_LEVEL,(RIVER_EDGE_Z-900.f)*.5f),
+                    half(700.f,.21f,(RIVER_EDGE_Z+900.f)*.5f);
+            for(int axis=0;axis<3;axis++)for(int sg:{-1,1}){
+                float p[4];for(int c=0;c<4;c++)p[c]=vp.m[c*4+3]+sg*vp.m[c*4+axis];
+                float d=p[0]*center.x+p[1]*center.y+p[2]*center.z+p[3];
+                float e=std::fabs(p[0])*half.x+std::fabs(p[1])*half.y+std::fabs(p[2])*half.z;
+                if(d+e < -.001f)refl=false;}}
+        int sc[4]={0,0,RD.shadowRes,RD.shadowRes};
+        bool useShadowCrop=!refl&&shadowReceiverRect(vp,lightVP,RD.shadowRes,sc);
+        if(benchWork.enabled&&useShadowCrop)benchWork.shadowPixels-=(uint64_t)RD.shadowRes*RD.shadowRes-(uint64_t)sc[2]*sc[3];
+        if(webMobileMode){
+            if(scrollTex)releaseStaticDepthCache();
+            if(!cachedGuardTris.empty()){cachedGuardTris.clear();cachedGuardTris.shrink_to_fit();cachedGuardBlocks.clear();cachedGuardBlocks.shrink_to_fit();}
+        }
+        int shadowOriginBin=0;bool cacheStatic=prepareCachedLight(lightVP,DM,shadowOriginBin);if(benchWork.enabled&&cacheStatic)++benchWork.cacheEligible;
         // shadow pass
         gl.BindFramebuffer(GL_FRAMEBUFFER, RD.shadowFbo);
         glViewport(0, 0, RD.shadowRes, RD.shadowRes);
         glClear(GL_DEPTH_BUFFER_BIT);
+        if(useShadowCrop){glEnable(GL_SCISSOR_TEST);glScissor(sc[0],sc[1],sc[2],sc[3]);}
         glEnable(GL_DEPTH_TEST);
         glDisable(GL_BLEND);
         glDisable(GL_CULL_FACE);
         glEnable(GL_POLYGON_OFFSET_FILL);
-        glPolygonOffset(1.6f, 3.0f);
+        glPolygonOffset(1.3f, 2.0f);
         gl.UseProgram(RD.pShadow);
         setMat(RD.pShadow, "uLightVP", lightVP);
-        RD.staticMesh.draw();
+        if(cacheStatic){cachedDepth(lightVP,shadowOriginBin);if(useShadowCrop){glEnable(GL_SCISSOR_TEST);glScissor(sc[0],sc[1],sc[2],sc[3]);}}
+        else{
+        gl.UseProgram(RD.pShadowOpaque);setMat(RD.pShadowOpaque,"uLightVP",lightVP);
+        benchWork.fastShadow=true;opaqueRanges.draw(RD.opaqueCasters,lightVP);benchWork.fastShadow=false;
+        gl.UseProgram(RD.pShadow);setMat(RD.pShadow,"uLightVP",lightVP);
+        complexRanges.draw(RD.complexCasters,lightVP);
+        }
+        gl.UseProgram(RD.pShadow);setMat(RD.pShadow,"uLightVP",lightVP);
         RD.dynMesh.draw();
+        RD.fenceMesh.draw();
         glDisable(GL_POLYGON_OFFSET_FILL);
+        if(useShadowCrop)glDisable(GL_SCISSOR_TEST);
 
+        benchWork.pass=1;
         // planar reflection of the city in the river
-        bool refl = cam.pos.z < 25.f || camFwd.z < -0.3f;
+        int reflRect[4]={0,0,RD.reflW,RD.reflH};
+        if(refl)refl=riverScreenRect(vp,RD.reflW,RD.reflH,reflRect);
         if (refl) {
             gl.BindFramebuffer(GL_FRAMEBUFFER, RD.reflFbo);
             glViewport(0, 0, RD.reflW, RD.reflH);
+            glEnable(GL_SCISSOR_TEST);glScissor(reflRect[0],reflRect[1],reflRect[2],reflRect[3]);
+            if(benchWork.enabled){benchWork.reflectionFrames++;benchWork.reflectionPixels+=(uint64_t)RD.reflW*RD.reflH;}
+            if(benchWork.enabled)benchWork.reflectionPixels-=(uint64_t)RD.reflW*RD.reflH-(uint64_t)reflRect[2]*reflRect[3];
             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
             M4 mirror = mTranslate(V3(0, WATER_LEVEL, 0)) * mScale(V3(1, -1, 1)) * mTranslate(V3(0, -WATER_LEVEL, 0));
             M4 rvp = proj * view * mirror;
             V3 rc(cam.pos.x, 2 * WATER_LEVEL - cam.pos.y, cam.pos.z);
-            drawSceneGeometry(rvp, lightVP, rc, time, true);
+            M4 cull=rvp;int x0=std::max(0,reflRect[0]-4),y0=std::max(0,reflRect[1]-4),x1=std::min(RD.reflW,reflRect[0]+reflRect[2]+4),y1=std::min(RD.reflH,reflRect[1]+reflRect[3]+4);
+            for(int k=0;k<4;k++){
+                cull.m[4*k]=(RD.reflW*rvp.m[4*k]+(RD.reflW-x0-x1)*rvp.m[4*k+3])/(x1-x0);
+                cull.m[4*k+1]=(RD.reflH*rvp.m[4*k+1]+(RD.reflH-y0-y1)*rvp.m[4*k+3])/(y1-y0);
+            }
+            drawSceneGeometry(rvp, lightVP, rc, time, true,&cull);
+            glDisable(GL_SCISSOR_TEST);
         }
+        benchWork.pass=2;
         // main pass
         if (shotMode && !RD.mainFbo) {
             RD.mainTex = makeTex(W, H, GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, GL_NEAREST, nullptr);
@@ -5409,6 +7358,7 @@ int main(int argc, char** argv) {
         glViewport(0, 0, W, H);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
         drawSceneGeometry(vp, lightVP, cam.pos, time, false);
+        benchWork.pass=3;
         // water
         glEnable(GL_BLEND);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
@@ -5436,7 +7386,7 @@ int main(int argc, char** argv) {
         glDisable(GL_DEPTH_TEST);
         glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
         hud.begin((float)W, (float)H);
-        hud.vignette(0.55f);
+        hud.vignette(0.13f);
         if (!hideHud) {
             if (mode == GM_TITLE) drawTitle(time);
             else {
@@ -5454,7 +7404,33 @@ int main(int argc, char** argv) {
         glDisable(GL_BLEND);
         glEnable(GL_DEPTH_TEST);
 
+        if(benchFinish){
+            benchFinish(); // exclude readback/PNG encoding, include real rendering and sim CPU.
+            if(frame>=benchWarm)benchMs.push_back(1000.*(SDL_GetPerformanceCounter()-now)/SDL_GetPerformanceFrequency());
+            if(frame==shotFrames&&!benchMs.empty()){
+                printf("BENCH_CACHE eligible=%llu reuse=%llu miss=%llu\n",(unsigned long long)benchWork.cacheEligible,(unsigned long long)benchWork.cacheReuse,(unsigned long long)benchWork.cacheMiss);
+                printf("BENCH_WORK shadow_tri=%llu shadow_draw=%llu mirror_tri=%llu mirror_draw=%llu main_tri=%llu main_draw=%llu water_tri=%llu water_draw=%llu shadow_px=%llu shadow_clear_px=%llu mirror_px=%llu mirror_frames=%llu dyn_vert=%llu fast_world_tri=%llu fast_shadow_tri=%llu material_tri=%llu order_swaps=%llu uniform_hits=%llu uniform_miss=%llu particle_culled=%llu shared_bytes=%llu orphan_bytes=%llu math_saved=%llu\n",
+                  (unsigned long long)benchWork.tri[0],(unsigned long long)benchWork.draw[0],
+                  (unsigned long long)benchWork.tri[1],(unsigned long long)benchWork.draw[1],
+                  (unsigned long long)benchWork.tri[2],(unsigned long long)benchWork.draw[2],
+                  (unsigned long long)benchWork.tri[3],(unsigned long long)benchWork.draw[3],
+                  (unsigned long long)benchWork.shadowPixels,(unsigned long long)benchWork.shadowClearPixels,
+                  (unsigned long long)benchWork.reflectionPixels,(unsigned long long)benchWork.reflectionFrames,
+                  (unsigned long long)benchWork.dynamicVertices,(unsigned long long)benchWork.fastWorldTriangles,(unsigned long long)benchWork.fastShadowTriangles,(unsigned long long)benchWork.materialTriangles,(unsigned long long)benchWork.orderSwaps,(unsigned long long)benchWork.uniformHits,(unsigned long long)benchWork.uniformMiss,(unsigned long long)benchWork.particleCulled,(unsigned long long)benchWork.sharedBytes,(unsigned long long)benchWork.orphanBytes,(unsigned long long)benchWork.mathSaved);
+                double sum=0;for(double ms:benchMs)sum+=ms;
+                std::sort(benchMs.begin(),benchMs.end());
+                auto pct=[&](double p){return benchMs[std::min(benchMs.size()-1,(size_t)std::ceil(benchMs.size()*p)-1)];};
+                printf("BENCH samples=%zu mean_ms=%.4f median_ms=%.4f p95_ms=%.4f fps=%.3f\n",benchMs.size(),sum/benchMs.size(),pct(.5),pct(.95),1000.*benchMs.size()/sum);
+            }
+        }
         if (shotMode && frame >= shotFrames) {
+#ifndef __EMSCRIPTEN__
+            if(benchFinish){
+                std::vector<float> depths((size_t)W*H);glReadPixels(0,0,W,H,GL_DEPTH_COMPONENT,GL_FLOAT,depths.data());
+                size_t uncovered=0;for(float d:depths)if(d>=1.f)++uncovered;
+                printf("BENCH_SKY uncovered=%zu total=%zu\n",uncovered,depths.size());
+            }
+#endif
             std::vector<uint8_t> px((size_t)W * H * 3);
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             gl.BindFramebuffer(GL_FRAMEBUFFER, RD.mainFbo);

@@ -78,3 +78,7 @@ The gameplay simulation still runs at the original fixed 120 Hz and the procedur
 ## Upstream
 
 Original project: https://github.com/OminousIndustries/OpusSkate
+
+## Graphics branch
+
+[Visual changes, before/after frame times and reproducible game-camera checks](docs/graphics/review.md).

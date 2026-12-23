@@ -1,0 +1,521 @@
+diff --git a/skate.cpp b/skate.cpp
+index 1b05736..14a3bf4 100644
+--- a/skate.cpp
++++ b/skate.cpp
+@@ -98,7 +98,6 @@ struct GLApi {
+ #define X(ret, name, args) ret (APIENTRY* name) args = nullptr;
+     GLFUNCS(X)
+ #undef X
+-    using BlitFn=void(APIENTRY*)(GLint, GLint, GLint, GLint, GLint, GLint, GLint, GLint, unsigned int, GLenum);BlitFn BlitFramebuffer=nullptr;
+     bool load() {
+         bool ok = true;
+ #define X(ret, name, args)                                                     \
+@@ -106,7 +105,6 @@ struct GLApi {
+     if (!name) { fprintf(stderr, "Missing GL function gl%s\n", #name); ok = false; }
+         GLFUNCS(X)
+ #undef X
+-        BlitFramebuffer=(BlitFn)SDL_GL_GetProcAddress("glBlitFramebuffer");
+         return ok;
+     }
+ } gl;
+@@ -516,39 +514,6 @@ struct GpuMesh {
+ };
+ 
+ // ----------------------------------------------------------------------------
+-// The index order is unchanged, so equal-depth layers (paint and coping) keep their draw order.
+-// A box crossing a plane stays visible. This deliberately does not attempt occlusion culling.
+-struct StaticIndexRanges {
+-    struct Range { V3 c,e; int first,count; };
+-    std::vector<Range> ranges;
+-    void build(const MeshBuilder& b,int tris){
+-        ranges.clear();int step=tris*3;
+-        for(int i=0;i<(int)b.idx.size();i+=step){
+-            int end=std::min((int)b.idx.size(),i+step);V3 lo(1e20f,1e20f,1e20f),hi(-1e20f,-1e20f,-1e20f);
+-            for(int j=i;j<end;j++){const float* p=b.v[b.idx[j]].p;
+-                lo.x=std::min(lo.x,p[0]);lo.y=std::min(lo.y,p[1]);lo.z=std::min(lo.z,p[2]);
+-                hi.x=std::max(hi.x,p[0]);hi.y=std::max(hi.y,p[1]);hi.z=std::max(hi.z,p[2]);}
+-            ranges.push_back({(lo+hi)*.5f,(hi-lo)*.5f,i,end-i});}
+-    }
+-    void draw(const GpuMesh& m,const M4& v)const {
+-        if(ranges.empty()){m.draw();return;}
+-        float planes[6][4];
+-        for(int axis=0;axis<3;axis++)for(int s=0;s<2;s++)for(int k=0;k<4;k++)
+-            planes[2*axis+s][k]=v.m[4*k+3]+(s?-1.f:1.f)*v.m[4*k+axis];
+-        gl.BindVertexArray(m.vao);int first=-1,count=0;
+-        auto flush=[&](){if(count){benchWorkAdd(count);glDrawElements(GL_TRIANGLES,count,GL_UNSIGNED_INT,reinterpret_cast<const void*>(sizeof(uint32_t)*(size_t)first));}first=-1;count=0;};
+-        for(auto& q:ranges){
+-            bool visible=true;for(const auto& p:planes){
+-                float c=p[0]*q.c.x+p[1]*q.c.y+p[2]*q.c.z+p[3];
+-                float e=std::fabs(p[0])*q.e.x+std::fabs(p[1])*q.e.y+std::fabs(p[2])*q.e.z;
+-                if(c+e<-.001f){visible=false;break;}}
+-            if(visible){if(first<0)first=q.first;count+=q.count;}else flush();}
+-        flush();gl.BindVertexArray(0);
+-    }
+-};
+-static StaticIndexRanges staticRanges;
+-static StaticIndexRanges opaqueRanges,complexRanges;
+-
+ // Shaders (GLSL 3.30 core). All surface detail is procedural.
+ // ----------------------------------------------------------------------------
+ static const char* WORLD_VS = R"(#version 300 es
+@@ -580,11 +545,6 @@ float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx
+ float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.0-2.0*f);
+   return mix(mix(hash12(i),hash12(i+vec2(1,0)),f.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),f.x), f.y); }
+ float fbm(vec2 p){ float s=0.0,a=0.5; for(int i=0;i<4;i++){ s+=a*vnoise(p); p=p*2.03+vec2(1.7,9.2); a*=0.5; } return s; }
+-// Footprints are computed before calling this helper. An exactly-zero
+-// existing AA weight has exactly-zero contribution at every neighboring
+-// pixel; no resolved material component or derivative is changed.
+-float weightedNoise(vec2 p,float w){if(w==0.)return 0.;return (vnoise(p)-.5)*w;}
+-float weightedHash(vec2 p,float w){if(w==0.)return 0.;return (hash12(p)-.5)*w;}
+ vec3 skyColor(vec3 d){
+   float h = clamp(d.y, -1.0, 1.0);
+   vec3 c = mix(uSkyHorizon, uSkyTop, pow(clamp(h,0.0,1.0),.66));
+@@ -944,10 +904,10 @@ void main(){
+     // These are world-space fields, so the road does not swim when the skater moves.
+     float slab = vnoise(p*.23), stone = vnoise(p*6.6);
+     float fine = 1.0-smoothstep(.22,1.15,max(fwidth(p.x),fwidth(p.y))*29.0);
+-    float grit=weightedNoise(p*29.0,fine);
++    float grit = (vnoise(p*29.0)-.5)*fine;
+     // Small mineral grains only resolve near the camera, never on a distant road.
+     vec2 chipsUV=p*99.;float chipAA=1.-smoothstep(.19,1.08,max(fwidth(chipsUV.x),fwidth(chipsUV.y)));
+-    float facets=weightedHash(floor(chipsUV),chipAA);
++    float facets=(hash12(floor(chipsUV))-.5)*chipAA;
+     float trafficAxis = (abs(p.x)<9.0 && abs(p.y)>7.0) ? p.x : p.y;
+     float lane = abs(fract(trafficAxis/4.5+.5)-.5)*4.5;
+     float track = 1.0-smoothstep(.32,.89,abs(lane-.81));
+@@ -979,8 +939,8 @@ void main(){
+     spec=.048+.055*track+.065*max(seal,tar); shin=22.0;
+   } else if(m == 25){                                      // worn road marking
+     float age=vnoise(vPos.xz*1.17);
++    float chips=vnoise(vPos.xz*34.0);
+     float fine=1.0-smoothstep(.25,1.0,max(fwidth(vPos.x),fwidth(vPos.z))*34.0);
+-    float chips=fine==0.?.5:vnoise(vPos.xz*34.0);
+     float exposed=smoothstep(.28,.72,age);
+     float missing=smoothstep(.42,.77,chips)*fine*(.17+.66*exposed);
+     float abrasion=(vnoise(vPos.xz*4.7)-.5)*.065;
+@@ -1003,7 +963,7 @@ void main(){
+     float edgeDist=min(edge.x,edge.y),foot=max(.00065,min(fwg.x,fwg.y)*.65);
+     float joint=1.-smoothstep(.0025-foot,.0055+foot,edgeDist);
+     float lip=(1.-smoothstep(.004,.012+foot,edgeDist))*(1.-joint);
+-    float stoneGr=weightedNoise(vPos.xz*61.,1.-smoothstep(.16,1.0,max(fwg.x,fwg.y)*92.7));
++    float stoneGr=(vnoise(vPos.xz*61.)-.5)*(1.-smoothstep(.16,1.0,max(fwg.x,fwg.y)*92.7));
+     float concrete = fbm(vPos.xz*2.0);
+     base *= 0.86 + 0.16*hash12(gi) + 0.1*concrete;
+     base *= 1.0 - joint*.43*aa;
+@@ -1065,9 +1025,6 @@ void main(){
+     vec2 ib=floor(b)*(2.*halfWire)+clamp(fract(b)-(.5-halfWire),0.,2.*halfWire);
+     vec2 cov=clamp((ib-ia)/fw,0.,1.);
+     surfaceAlpha=1.-(1.-cov.x)*(1.-cov.y);
+-    // This mesh blends after opaque depth with depth writes disabled. At
+-    // exactly zero coverage the original source-alpha blend is a no-op.
+-    if(surfaceAlpha==0.)discard;
+     // Oxidised dark wire; the broad supports retain separate metallic material.
+     // Gentle highlight on the core remains integrated over its true projected area.
+     float shade=vnoise(fuv*vec2(.53,.72));
+@@ -1533,14 +1490,12 @@ void main(){
+ 
+   vec3 col = base * sqrt(max(indirect + uSunCol * diff * sh * (1.-.26*groundContactAO-.25*wallFootAO-.40*boardContactAO), vec3(0.0)));
+ 
+-  if(sh>0. && ndl>0. && spec>0.){
+   vec3 H = normalize(uSunDir + V);
+   float noH = max(dot(n, H), 0.0);
+   float voH = max(dot(V, H), 0.0);
+   float fres = 0.04 + 0.96*pow(1.0 - voH, 5.0);
+   float specNorm = 0.22 + shin*0.009;
+   col += uSunCol * spec * pow(noH, shin) * specNorm * (0.25 + 0.45*fres) * sh * max(ndl, 0.0);
+-  }
+ 
+   float rim = pow(1.0 - max(dot(n, V), 0.0), 3.0);
+   col += base * uSkyHorizon * rim * 0.018;
+@@ -1585,11 +1540,6 @@ void main(){
+ }
+ )";
+ 
+-static const char* SHADOW_OPAQUE_FS=R"(#version 300 es
+-precision highp float;
+-void main(){}
+-)";
+-
+ static const char* SKY_VS = R"(#version 300 es
+ precision highp float;
+ precision highp int;
+@@ -6298,8 +6248,6 @@ static Lighting LIGHT;
+ struct Renderer {
+     GLuint pWorld = 0, pShadow = 0, pSky = 0, pWater = 0, pPart = 0, pHud = 0;
+     GpuMesh staticMesh, dynMesh, waterMesh, fenceMesh;
+-    GLuint pShadowOpaque=0;
+-GpuMesh opaqueCasters,complexCasters;
+     GLuint shadowFbo = 0, shadowTex = 0, surfaceGrain = 0, figureMicrotexture = 0;
+     GLuint groundAoTex = 0;
+     int shadowRes = 3072;
+@@ -6422,8 +6370,6 @@ static void initRenderer() {
+     std::string shadowShader=SHADOW_FS;
+     shadowShader.insert(shadowShader.find("void main()"),CANOPY_MASK_GLSL);
+     RD.pShadow = makeProgram("shadow", SHADOW_VS, shadowShader);
+-
+-    RD.pShadowOpaque=makeProgram("opaque shadow",SHADOW_VS,SHADOW_OPAQUE_FS);
+     loadTownFields();
+     RD.pSky = makeProgram("sky", SKY_VS, fsWithCommon(SKY_FS_MAIN));
+     RD.pWater = makeProgram("water", WATER_VS, fsWithCommon(WATER_FS_MAIN));
+@@ -6513,253 +6459,7 @@ static M4 lightMatrix(V3 focus) {
+     return mOrtho(-R, R, -R, R, 1.f, 330.f) * view;
+ }
+ 
+-// Clip the camera frustum volume to the light frustum. Every point that can
+-// sample the shadow texture is contained in the resulting 2D light-space
+-// bounds. Crop the raster workload only, leaving shadow resolution unchanged.
+-static bool shadowReceiverRect(const M4& vp,const M4& light,int size,int* rect){
+-    struct H {float a[4];};
+-    auto p=[](const M4& m,H a){H b{};for(int k=0;k<4;k++)for(int j=0;j<4;j++)b.a[k]+=m.m[j*4+k]*a.a[j];return b;};
+-    M4 toCamera=vp*mInverse(light),toLight=light*mInverse(vp);
+-    const int faces[6][4]={{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
+-    float mn[]={1.f,1.f},mx[]={-1.f,-1.f};bool found=false;
+-    // Find intersection vertices by clipping both convex frusta polyhedra.
+-    for(int pass=0;pass<2;pass++){
+-      for(auto& face:faces){H a[20],b[20];int n=4;
+-        for(int i=0;i<4;i++){int j=face[i];a[i]={{j&1?1.f:-1.f,j&2?1.f:-1.f,j&4?1.f:-1.f,1.f}};
+-          if(pass)a[i]=p(toLight,a[i]);}
+-        for(int plane=0;plane<6&&n;plane++){
+-          int axis=plane/2;float sign=plane%2?1.f:-1.f;
+-          auto d=[&](H q){H r=pass?q:p(toCamera,q);return r.a[3]+sign*r.a[axis];};
+-          int m=0;for(int i=0;i<n;i++){H x=a[i],y=a[(i+1)%n];float dx=d(x),dy=d(y);
+-            if(dx>=0)b[m++]=x;
+-            if((dx<0)!=(dy<0)){float t=dx/(dx-dy);H q{};for(int k=0;k<4;k++)q.a[k]=x.a[k]+t*(y.a[k]-x.a[k]);b[m++]=q;}
+-          }n=m;for(int i=0;i<n;i++)a[i]=b[i];
+-        }
+-        for(int i=0;i<n;i++){if(a[i].a[3]<.000001f)continue;found=true;for(int k=0;k<2;k++){
+-           float q=a[i].a[k]/a[i].a[3];mn[k]=std::min(mn[k],q);mx[k]=std::max(mx[k],q);}}
+-      }
+-    }
+-    if(!found)return false;
+-    for(int k=0;k<2;k++){
+-      int lo=std::max(0,(int)floor((mn[k]*.5f+.5f)*size)-8);
+-      int hi=std::min(size,(int)ceil((mx[k]*.5f+.5f)*size)+8);
+-      rect[k]=lo;rect[k+2]=hi-lo;
+-    }
+-    return rect[2]>0&&rect[3]>0;
+-}
+-
+-// Exact depth blits between same-resolution tiles and the moving shadow target.
+-// Quantize only the directional depth origin. Before changing it, conservatively
+-// verify that no static or dynamic caster can intersect either altered clipping
+-// slab. A failed test uses the previous exact raster path for that frame.
+-// Preproject immutable triangles once in the fixed directional basis. AABB
+-// blocks reject the majority; possible altered near/far intersections are
+-// tested against the actual triangle clipped by the current light rectangle.
+-struct CachedLightTriangle{V3 p[3];};
+-struct CachedLightBlock{V3 lo,hi;size_t first,last;};
+-static std::vector<CachedLightTriangle> cachedGuardTris;
+-static std::vector<CachedLightBlock> cachedGuardBlocks;
+-static M4 fixedLightBasis(){
+-    static const M4 v=mOrtho(-52.f,52.f,-52.f,52.f,1.f,330.f)*mLookAt(LIGHT.sunDir*150.f,V3(),V3(0,1,0));return v;
+-}
+-static void buildCachedGuard(const MeshBuilder& b){
+-    M4 basis=fixedLightBasis();basis.m[12]=basis.m[13]=basis.m[14]=0;
+-    // Reserve the cumulative total before appending FM then SM. Reserving
+-    // only the new source count forced vector growth after the first mesh.
+-    cachedGuardTris.reserve(cachedGuardTris.size()+b.idx.size()/3);
+-    cachedGuardBlocks.reserve(cachedGuardBlocks.size()+(b.idx.size()+383)/384);
+-    for(size_t start=0;start<b.idx.size();start+=384){
+-        CachedLightBlock q{V3(1e30f,1e30f,1e30f),V3(-1e30f,-1e30f,-1e30f),cachedGuardTris.size(),0};
+-        size_t end=std::min(start+384,b.idx.size());
+-        for(size_t i=start;i<end;i+=3){
+-            CachedLightTriangle t;
+-            for(int j=0;j<3;j++){const float* p=b.v[b.idx[i+j]].p;t.p[j]=xPoint(basis,V3(p[0],p[1],p[2]));
+-                V3 x=t.p[j];q.lo.x=std::min(q.lo.x,x.x);q.lo.y=std::min(q.lo.y,x.y);q.lo.z=std::min(q.lo.z,x.z);
+-                q.hi.x=std::max(q.hi.x,x.x);q.hi.y=std::max(q.hi.y,x.y);q.hi.z=std::max(q.hi.z,x.z);}
+-            cachedGuardTris.push_back(t);
+-        }
+-        q.last=cachedGuardTris.size();cachedGuardBlocks.push_back(q);
+-    }
+-}
+-static bool shadowCacheFailed=false;
+-static bool cachePlatformAllowed(){
+-    if(webMobileMode||shadowCacheFailed)return false;
+-    if(!gl.BlitFramebuffer){static bool said=false;if(!said){said=true;fprintf(stderr,"Optional static shadow cache disabled: depth blit unavailable.\n");}return false;}
+-#ifdef __EMSCRIPTEN__
+-    static bool lowMem=EM_ASM_INT({return (((typeof navigator!=='undefined')&&navigator.deviceMemory&&navigator.deviceMemory<4)||((typeof matchMedia==='function')&&matchMedia('(pointer:coarse)').matches))?1:0;})!=0;
+-    if(lowMem)return false;
+-#endif
+-    return true;
+-}
+-static bool prepareCachedLight(M4& light,const MeshBuilder& dynamic,int& bin){
+-    // Mobile/low-memory browsers keep the exact standard shadow path and never
+-    // allocate the large optional attachment; quality is unchanged.
+-    if(!cachePlatformAllowed()||cachedGuardTris.empty())return false;
+-    const float old=light.m[14];bin=(int)std::lround(old*32.f);float b=bin*.03125f;
+-    float starts[2]={std::min(-1.f-old,-1.f-b)-.0002f,std::min(1.f-old,1.f-b)-.0002f};
+-    float ends[2]={std::max(-1.f-old,-1.f-b)+.0002f,std::max(1.f-old,1.f-b)+.0002f};
+-    float xmin=-1.003f-light.m[12],xmax=1.003f-light.m[12],ymin=-1.003f-light.m[13],ymax=1.003f-light.m[13];
+-    auto intersects=[&](float lo,float hi){for(int i=0;i<2;i++)if(hi>=starts[i]&&lo<=ends[i])return true;return false;};
+-    auto suspect=[&](const CachedLightTriangle& t){
+-        V3 lo(1e30f,1e30f,1e30f),hi(-1e30f,-1e30f,-1e30f);
+-        for(V3 x:t.p){lo.x=std::min(lo.x,x.x);lo.y=std::min(lo.y,x.y);lo.z=std::min(lo.z,x.z);hi.x=std::max(hi.x,x.x);hi.y=std::max(hi.y,x.y);hi.z=std::max(hi.z,x.z);}
+-        if(lo.x>xmax||hi.x<xmin||lo.y>ymax||hi.y<ymin||!intersects(lo.z,hi.z))return false;
+-        V3 a[12],out[12];int n=3;for(int j=0;j<3;j++)a[j]=t.p[j];
+-        // Clip the actual triangle to the two light axes, then check its
+-        // exact remaining depth extent. Large ground planes no longer
+-        // force fallback merely because their distant AABB crosses a slab.
+-        for(int p=0;p<4&&n;p++){
+-            auto d=[&](V3 x){return p==0?x.x-xmin:p==1?xmax-x.x:p==2?x.y-ymin:ymax-x.y;};
+-            int m=0;for(int i=0;i<n;i++){V3 x=a[i],y=a[(i+1)%n];float dx=d(x),dy=d(y);
+-                if(dx>=0)out[m++]=x;if((dx<0)!=(dy<0))out[m++]=x+(y-x)*(dx/(dx-dy));}
+-            n=m;for(int j=0;j<n;j++)a[j]=out[j];
+-        }
+-        if(!n)return false;float low=1e30f,high=-1e30f;for(int i=0;i<n;i++){low=std::min(low,a[i].z);high=std::max(high,a[i].z);}
+-        return intersects(low,high);
+-    };
+-    for(auto& q:cachedGuardBlocks){
+-        if(q.lo.x>xmax||q.hi.x<xmin||q.lo.y>ymax||q.hi.y<ymin||!intersects(q.lo.z,q.hi.z))continue;
+-        for(size_t i=q.first;i<q.last;i++)if(suspect(cachedGuardTris[i]))return false;
+-    }
+-    M4 stable=fixedLightBasis();stable.m[12]=stable.m[13]=stable.m[14]=0;
+-    for(size_t i=0;i<dynamic.idx.size();i+=3){
+-        CachedLightTriangle t;for(int j=0;j<3;j++){const float* p=dynamic.v[dynamic.idx[i+j]].p;t.p[j]=xPoint(stable,V3(p[0],p[1],p[2]));}
+-        if(suspect(t))return false;
+-    }
+-    for(int col=0;col<3;col++)for(int row=0;row<3;row++)light.m[col*4+row]=stable.m[col*4+row];
+-    light.m[14]=b;return true;
+-}
+-// Scroll the static map by integer texels, rasterizing only newly exposed
+-// strips. Two static maps ping-pong; the composited map still receives every
+-// dynamic caster each frame. The projection guard decides when reuse is valid.
+-// Single additional static depth target. RD.shadowFbo doubles as the
+-// temporary scroll destination; copy its static-only result back before
+-// submitting dynamic casters. Same depth precision/resolution, half the
+-// additional texture memory of two cached maps.
+-static GLuint scrollTex=0,scrollFbo=0;
+-static int previousLeft=0,previousBottom=0,previousBin=0,previousSize=0;
+-static bool scrollValid=false,scrollCopyChecked=false,scrollOverlapChecked=false;
+-static void releaseStaticDepthCache(){
+-    if(scrollTex){if(scrollFbo){gl.BindFramebuffer(GL_FRAMEBUFFER,scrollFbo);gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,0,0);}
+-        glDeleteTextures(1,&scrollTex);scrollTex=0;gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);}
+-    scrollValid=false;scrollCopyChecked=false;scrollOverlapChecked=false;previousSize=0;
+-}
+-static void cachedDepth(const M4& light,int bin){
+-    int R=RD.shadowRes;
+-    if(previousSize!=R){
+-        releaseStaticDepthCache();
+-        if(!shadowCacheFailed){
+-            // The ordinary shadow target already exists; if the optional
+-            // allocation fails, leave it untouched and continue normally.
+-            scrollTex=makeTex(R,R,GL_DEPTH_COMPONENT24,GL_DEPTH_COMPONENT,GL_UNSIGNED_INT,GL_NEAREST,nullptr);
+-            GLenum allocError=glGetError();
+-            if(!scrollFbo)gl.GenFramebuffers(1,&scrollFbo);
+-            gl.BindFramebuffer(GL_FRAMEBUFFER,scrollFbo);
+-            gl.FramebufferTexture2D(GL_FRAMEBUFFER,GL_DEPTH_ATTACHMENT,GL_TEXTURE_2D,scrollTex,0);
+-#ifdef __EMSCRIPTEN__
+-            const GLenum none=GL_NONE;glDrawBuffers(1,&none);
+-#else
+-            glDrawBuffer(GL_NONE);
+-#endif
+-            glReadBuffer(GL_NONE);
+-            GLenum status=gl.CheckFramebufferStatus(GL_FRAMEBUFFER);
+-            GLenum setupError=glGetError();
+-            if(!scrollTex||allocError!=GL_NO_ERROR||setupError!=GL_NO_ERROR||status!=GL_FRAMEBUFFER_COMPLETE){
+-                shadowCacheFailed=true;releaseStaticDepthCache();
+-                fprintf(stderr,"Optional static shadow cache disabled: resource allocation unavailable.\n");
+-            }else {previousSize=R;printf("Static shadow cache active: one %d x %d depth attachment.\n",R,R);}
+-        }
+-    }
+-    int left=-(int)std::lround((light.m[12]+1.f)*R*.5f),bottom=-(int)std::lround((light.m[13]+1.f)*R*.5f);
+-    int dx=left-previousLeft,dy=bottom-previousBottom;
+-    bool overlap=scrollValid&&previousBin==bin&&std::abs(dx)<R&&std::abs(dy)<R;
+-    if(benchWork.enabled){if(overlap)++benchWork.cacheReuse;else ++benchWork.cacheMiss;}
+-    if(overlap){static bool reported=false;if(!reported){reported=true;printf("Static shadow cache reuse confirmed.\n");}}
+-    glDisable(GL_SCISSOR_TEST);gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);
+-    auto draw=[&](int x,int y,int w,int h){
+-        if(w<=0||h<=0)return;glViewport(0,0,R,R);glEnable(GL_SCISSOR_TEST);glScissor(x,y,w,h);glClear(GL_DEPTH_BUFFER_BIT);
+-        // The shader retains the full original shadow projection. Use the
+-        // 4-pixel expanded exposed-strip projection solely for conservative
+-        // CPU range rejection. Preserve exact GPU viewport/scissor/depth/order.
+-        int x0=std::max(0,x-4),y0=std::max(0,y-4),x1=std::min(R,x+w+4),y1=std::min(R,y+h+4);
+-        M4 cull=light;
+-        for(int k=0;k<4;k++){
+-            cull.m[4*k+0]=(R*light.m[4*k+0]+(R-x0-x1)*light.m[4*k+3])/(x1-x0);
+-            cull.m[4*k+1]=(R*light.m[4*k+1]+(R-y0-y1)*light.m[4*k+3])/(y1-y0);
+-        }
+-        gl.UseProgram(RD.pShadowOpaque);setMat(RD.pShadowOpaque,"uLightVP",light);
+-        benchWork.fastShadow=true;opaqueRanges.draw(RD.opaqueCasters,cull);benchWork.fastShadow=false;
+-        gl.UseProgram(RD.pShadow);setMat(RD.pShadow,"uLightVP",light);complexRanges.draw(RD.complexCasters,cull);
+-        glDisable(GL_SCISSOR_TEST);
+-    };
+-    if(shadowCacheFailed||!scrollTex){
+-        draw(0,0,R,R);glViewport(0,0,R,R);return;
+-    }
+-    if(overlap){
+-        int srcX=std::max(0,dx),srcY=std::max(0,dy),dstX=std::max(0,-dx),dstY=std::max(0,-dy);
+-        int w=R-std::abs(dx),h=R-std::abs(dy);
+-        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,scrollFbo);gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,RD.shadowFbo);
+-        gl.BlitFramebuffer(srcX,srcY,srcX+w,srcY+h,dstX,dstY,dstX+w,dstY+h,GL_DEPTH_BUFFER_BIT,GL_NEAREST);
+-        if(!scrollOverlapChecked){scrollOverlapChecked=true;if(glGetError()!=GL_NO_ERROR){
+-            shadowCacheFailed=true;releaseStaticDepthCache();gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);draw(0,0,R,R);return;}}
+-        gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);
+-        if(dx>0)draw(w,0,dx,R);else if(dx<0)draw(0,0,-dx,R);
+-        if(dy>0)draw(dstX,h,w,dy);else if(dy<0)draw(dstX,0,w,-dy);
+-    }else draw(0,0,R,R);
+-    if(!overlap||dx!=0||dy!=0){
+-        gl.BindFramebuffer(GL_READ_FRAMEBUFFER,RD.shadowFbo);gl.BindFramebuffer(GL_DRAW_FRAMEBUFFER,scrollFbo);
+-        gl.BlitFramebuffer(0,0,R,R,0,0,R,R,GL_DEPTH_BUFFER_BIT,GL_NEAREST);
+-        if(!scrollCopyChecked){scrollCopyChecked=true;if(glGetError()!=GL_NO_ERROR){
+-            shadowCacheFailed=true;releaseStaticDepthCache();gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);return;}}
+-        scrollValid=true;previousBin=bin;previousLeft=left;previousBottom=bottom;
+-    }
+-    gl.BindFramebuffer(GL_FRAMEBUFFER,RD.shadowFbo);glViewport(0,0,R,R);
+-}
+-// Conservative crop in the original reflection viewport, not a resolution change.
+-// Clip all box faces in homogeneous clip space; the vertical envelope contains
+-// every wave-displaced river triangle. Sampling warp is padded on both sides.
+-static bool riverScreenRect(const M4& vp,int w,int h,int* rect){
+-    struct H {float a[4];};
+-    auto p=[&](float x,float y,float z){H t{};for(int k=0;k<4;k++)t.a[k]=vp.m[k]*x+vp.m[4+k]*y+vp.m[8+k]*z+vp.m[12+k];return t;};
+-    auto full=[&](){rect[0]=rect[1]=0;rect[2]=w;rect[3]=h;return true;};
+-    const M4 inv=mInverse(vp);
+-    for(int i=0;i<8;i++){
+-        double x=i&1?1.:-1.,y=i&2?1.:-1.,z=i&4?1.:-1.;double q[4];
+-        for(int k=0;k<4;k++)q[k]=inv.m[k]*x+inv.m[4+k]*y+inv.m[8+k]*z+inv.m[12+k];
+-        if(!std::isfinite(q[3])||std::fabs(q[3])<1e-6)return full();
+-        for(int k=0;k<3;k++)q[k]/=q[3];
+-        if(!std::isfinite(q[0])||!std::isfinite(q[1])||!std::isfinite(q[2]))return full();
+-        // Generous extra world-space guard for inverse floating precision.
+-        if(q[0]>=-702.&&q[0]<=702.&&q[1]>=WATER_LEVEL-.31&&q[1]<=WATER_LEVEL+.31&&q[2]>=-902.&&q[2]<=RIVER_EDGE_Z+2.)return full();
+-    }
+-    H v[8];for(int i=0;i<8;i++)v[i]=p(i&1?700.f:-700.f,WATER_LEVEL+(i&2?.201f:-.201f),i&4?RIVER_EDGE_Z:-900.f);
+-    float mn[2]={1.f,1.f},mx[2]={-1.f,-1.f};bool found=false;
+-    const int faces[6][4]={{0,1,3,2},{4,5,7,6},{0,1,5,4},{2,3,7,6},{0,2,6,4},{1,3,7,5}};
+-    for(auto& face:faces){
+-        H a[20],b[20];int n=4;for(int i=0;i<4;i++)a[i]=v[face[i]];
+-        for(int plane=0;plane<6&&n;plane++){
+-            int axis=plane/2;float sign=plane%2?1.f:-1.f;
+-            auto d=[&](H q){return q.a[3]+sign*q.a[axis];};
+-            int m=0;for(int k=0;k<n;k++){H x=a[k],y=a[(k+1)%n];float dx=d(x),dy=d(y);
+-                if(dx>=0)b[m++]=x;
+-                if((dx<0)!=(dy<0)){float t=dx/(dx-dy);H q{};for(int k=0;k<4;k++)q.a[k]=x.a[k]+t*(y.a[k]-x.a[k]);b[m++]=q;}
+-            }n=m;for(int k=0;k<n;k++)a[k]=b[k];
+-        }
+-        for(int i=0;i<n;i++){if(a[i].a[3]<.0001f)continue;found=true;for(int k=0;k<2;k++){float q=a[i].a[k]/a[i].a[3];mn[k]=std::min(mn[k],q);mx[k]=std::max(mx[k],q);}}
+-    }
+-    if(!found){rect[0]=rect[1]=0;rect[2]=w;rect[3]=h;return true;}
+-    int dims[]={w,h};for(int k=0;k<2;k++){
+-        // Water shader offsets normalized reflection sample by at most .035
+-        // and the bilinear filter needs surrounding texels.
+-        int pad=2+(int)std::ceil(.035f*dims[k]);
+-        int lo=std::max(0,(int)std::floor((mn[k]*.5f+.5f)*dims[k])-pad);
+-        int hi=std::min(dims[k],(int)std::ceil((mx[k]*.5f+.5f)*dims[k])+pad);
+-        rect[k]=lo;rect[k+2]=hi-lo;
+-    }
+-    if(rect[2]<=0||rect[3]<=0)return full();return true;
+-}
+-
+-static void drawSceneGeometry(const M4& vp, const M4& lightVP, V3 camPos, float time, bool clip,const M4* proofCull=nullptr) {
++static void drawSceneGeometry(const M4& vp, const M4& lightVP, V3 camPos, float time, bool clip) {
+     // sky
+     glDisable(GL_DEPTH_TEST);
+     glDepthMask(GL_FALSE);
+@@ -6786,7 +6486,7 @@ static void drawSceneGeometry(const M4& vp, const M4& lightVP, V3 camPos, float
+     gl.ActiveTexture(GL_TEXTURE0+1);glBindTexture(GL_TEXTURE_2D,RD.groundAoTex);
+     gl.Uniform1i(U_(RD.pWorld,"uGroundAO"),1);
+     gl.ActiveTexture(GL_TEXTURE0);
+-    staticRanges.draw(RD.staticMesh,proofCull?*proofCull:vp);
++    RD.staticMesh.draw();
+     RD.dynMesh.draw();
+     // Analytical coverage is blended in linear surface order after opaque depth.
+     // The true apertures never occlude underlying actors; at subpixel scale average
+@@ -7040,23 +6740,9 @@ int main(int argc, char** argv) {
+ #endif
+     buildLevel();
+     RD.groundAoTex=bakeGroundContact();
+-    staticRanges.build(SM,256);
+-    {
+-        MeshBuilder opaqueDepth,complexDepth;opaqueDepth.v=SM.v;complexDepth.v=SM.v;
+-        for(size_t i=0;i<SM.idx.size();i+=3){
+-            const Vtx& v=SM.v[SM.idx[i+2]];
+-            auto& dst=(v.c[3]==10 || v.c[3]==11 || v.c[3]==7)?complexDepth:opaqueDepth;
+-            dst.idx.insert(dst.idx.end(),SM.idx.begin()+i,SM.idx.begin()+i+3);
+-        }
+-        opaqueRanges.build(opaqueDepth,64);complexRanges.build(complexDepth,64);
+-        RD.opaqueCasters.upload(opaqueDepth,false);RD.complexCasters.upload(complexDepth,false);
+-    }
+     RD.staticMesh.upload(SM, false);
+     RD.waterMesh.upload(WM, false);
+-    if(cachePlatformAllowed())buildCachedGuard(FM);
+     RD.fenceMesh.upload(FM, false);FM.clear();FM.v.shrink_to_fit();FM.idx.shrink_to_fit();
+-    if(cachePlatformAllowed())buildCachedGuard(SM);
+-    if(benchWarm>=0)printf("BENCH_GUARD triangles=%zu tri_size_bytes=%zu tri_capacity_bytes=%zu blocks=%zu block_size_bytes=%zu block_capacity_bytes=%zu\n",cachedGuardTris.size(),cachedGuardTris.size()*sizeof(CachedLightTriangle),cachedGuardTris.capacity()*sizeof(CachedLightTriangle),cachedGuardBlocks.size(),cachedGuardBlocks.size()*sizeof(CachedLightBlock),cachedGuardBlocks.capacity()*sizeof(CachedLightBlock));
+     size_t staticTris = SM.idx.size() / 3;
+     SM.clear(); SM.v.shrink_to_fit(); SM.idx.shrink_to_fit();
+     initNpcs();
+@@ -7273,29 +6959,10 @@ int main(int argc, char** argv) {
+         V3 focus = mode == GM_TITLE ? V3(14, 0, -26) : visualPlayerPos;
+         M4 lightVP = lightMatrix(focus + camFwd * 20.f);
+         benchWork.pass=0;if(benchWork.enabled){benchWork.shadowPixels+=(uint64_t)RD.shadowRes*RD.shadowRes;benchWork.shadowClearPixels+=(uint64_t)RD.shadowRes*RD.shadowRes;}
+-        bool refl = cam.pos.z < 25.f || camFwd.z < -0.3f;
+-        // River kind zero alone samples the planar target. Include the
+-        // full shader-displaced wave envelope, so no visible water loses reflection.
+-        if(refl){V3 center(0,WATER_LEVEL,(RIVER_EDGE_Z-900.f)*.5f),
+-                    half(700.f,.21f,(RIVER_EDGE_Z+900.f)*.5f);
+-            for(int axis=0;axis<3;axis++)for(int sg:{-1,1}){
+-                float p[4];for(int c=0;c<4;c++)p[c]=vp.m[c*4+3]+sg*vp.m[c*4+axis];
+-                float d=p[0]*center.x+p[1]*center.y+p[2]*center.z+p[3];
+-                float e=std::fabs(p[0])*half.x+std::fabs(p[1])*half.y+std::fabs(p[2])*half.z;
+-                if(d+e < -.001f)refl=false;}}
+-        int sc[4]={0,0,RD.shadowRes,RD.shadowRes};
+-        bool useShadowCrop=!refl&&shadowReceiverRect(vp,lightVP,RD.shadowRes,sc);
+-        if(benchWork.enabled&&useShadowCrop)benchWork.shadowPixels-=(uint64_t)RD.shadowRes*RD.shadowRes-(uint64_t)sc[2]*sc[3];
+-        if(webMobileMode){
+-            if(scrollTex)releaseStaticDepthCache();
+-            if(!cachedGuardTris.empty()){cachedGuardTris.clear();cachedGuardTris.shrink_to_fit();cachedGuardBlocks.clear();cachedGuardBlocks.shrink_to_fit();}
+-        }
+-        int shadowOriginBin=0;bool cacheStatic=prepareCachedLight(lightVP,DM,shadowOriginBin);if(benchWork.enabled&&cacheStatic)++benchWork.cacheEligible;
+         // shadow pass
+         gl.BindFramebuffer(GL_FRAMEBUFFER, RD.shadowFbo);
+         glViewport(0, 0, RD.shadowRes, RD.shadowRes);
+         glClear(GL_DEPTH_BUFFER_BIT);
+-        if(useShadowCrop){glEnable(GL_SCISSOR_TEST);glScissor(sc[0],sc[1],sc[2],sc[3]);}
+         glEnable(GL_DEPTH_TEST);
+         glDisable(GL_BLEND);
+         glDisable(GL_CULL_FACE);
+@@ -7303,40 +6970,23 @@ int main(int argc, char** argv) {
+         glPolygonOffset(1.3f, 2.0f);
+         gl.UseProgram(RD.pShadow);
+         setMat(RD.pShadow, "uLightVP", lightVP);
+-        if(cacheStatic){cachedDepth(lightVP,shadowOriginBin);if(useShadowCrop){glEnable(GL_SCISSOR_TEST);glScissor(sc[0],sc[1],sc[2],sc[3]);}}
+-        else{
+-        gl.UseProgram(RD.pShadowOpaque);setMat(RD.pShadowOpaque,"uLightVP",lightVP);
+-        benchWork.fastShadow=true;opaqueRanges.draw(RD.opaqueCasters,lightVP);benchWork.fastShadow=false;
+-        gl.UseProgram(RD.pShadow);setMat(RD.pShadow,"uLightVP",lightVP);
+-        complexRanges.draw(RD.complexCasters,lightVP);
+-        }
+-        gl.UseProgram(RD.pShadow);setMat(RD.pShadow,"uLightVP",lightVP);
++        RD.staticMesh.draw();
+         RD.dynMesh.draw();
+         RD.fenceMesh.draw();
+         glDisable(GL_POLYGON_OFFSET_FILL);
+-        if(useShadowCrop)glDisable(GL_SCISSOR_TEST);
+ 
+         benchWork.pass=1;
+         // planar reflection of the city in the river
+-        int reflRect[4]={0,0,RD.reflW,RD.reflH};
+-        if(refl)refl=riverScreenRect(vp,RD.reflW,RD.reflH,reflRect);
++        bool refl = cam.pos.z < 25.f || camFwd.z < -0.3f;
+         if (refl) {
+             gl.BindFramebuffer(GL_FRAMEBUFFER, RD.reflFbo);
+             glViewport(0, 0, RD.reflW, RD.reflH);
+-            glEnable(GL_SCISSOR_TEST);glScissor(reflRect[0],reflRect[1],reflRect[2],reflRect[3]);
+             if(benchWork.enabled){benchWork.reflectionFrames++;benchWork.reflectionPixels+=(uint64_t)RD.reflW*RD.reflH;}
+-            if(benchWork.enabled)benchWork.reflectionPixels-=(uint64_t)RD.reflW*RD.reflH-(uint64_t)reflRect[2]*reflRect[3];
+             glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+             M4 mirror = mTranslate(V3(0, WATER_LEVEL, 0)) * mScale(V3(1, -1, 1)) * mTranslate(V3(0, -WATER_LEVEL, 0));
+             M4 rvp = proj * view * mirror;
+             V3 rc(cam.pos.x, 2 * WATER_LEVEL - cam.pos.y, cam.pos.z);
+-            M4 cull=rvp;int x0=std::max(0,reflRect[0]-4),y0=std::max(0,reflRect[1]-4),x1=std::min(RD.reflW,reflRect[0]+reflRect[2]+4),y1=std::min(RD.reflH,reflRect[1]+reflRect[3]+4);
+-            for(int k=0;k<4;k++){
+-                cull.m[4*k]=(RD.reflW*rvp.m[4*k]+(RD.reflW-x0-x1)*rvp.m[4*k+3])/(x1-x0);
+-                cull.m[4*k+1]=(RD.reflH*rvp.m[4*k+1]+(RD.reflH-y0-y1)*rvp.m[4*k+3])/(y1-y0);
+-            }
+-            drawSceneGeometry(rvp, lightVP, rc, time, true,&cull);
+-            glDisable(GL_SCISSOR_TEST);
++            drawSceneGeometry(rvp, lightVP, rc, time, true);
+         }
+         benchWork.pass=2;
+         // main pass
